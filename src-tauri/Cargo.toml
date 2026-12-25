@@ -80,3 +80,8 @@ opt-level = 3
 # the engine no faster. Keep `panic = "unwind"`: editor.rs turns engine panics into error messages.
 [profile.release]
 strip = true
+
+# Only compiler plugins and build scripts. Rust 1.95 can strip a plugin into a file that macOS 27
+# refuses to load, which stops the build: https://github.com/rust-lang/rust/issues/157750
+[profile.release.build-override]
+strip = "none"
