@@ -1,14 +1,14 @@
 import { useEffect, useState } from "react";
+import { openMicrophone } from "@/lib/microphone";
 import { hasMediaApi } from "@/lib/utils";
 
 /**
  * Live microphone monitor: opens the default mic and exposes AnalyserNodes that
  * the UI can read (on its own rAF) to draw level meters and a waveform.
  *
- * The recorder clones this stream instead of opening the mic again. On macOS
- * every getUserMedia call makes WebKit create and, about 3s later, discard a
- * voice-processing unit; each step restarts the audio devices and freezes every
- * AudioContext clock for ~0.5s, which used to cut ~1s out of each recording.
+ * The recorder clones this stream instead of opening the mic again: opening a
+ * mic pauses every AudioContext clock (see lib/microphone.ts), which used to cut
+ * ~1s out of each recording.
  * Constraints (no DSP, stereo, 48k) mirror AUDIO_SAMPLE_RATE /
  * AUDIO_NUM_CHANNELS in recording-canvas.tsx, which opens its own mic only when
  * the monitor has none.
@@ -68,15 +68,13 @@ export function useAudioMonitor(enabled: boolean, deviceId?: string): AudioMonit
 
     (async () => {
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
-            echoCancellation: false,
-            noiseSuppression: false,
-            autoGainControl: false,
-            channelCount: MONITOR_CHANNELS,
-            sampleRate: MONITOR_SAMPLE_RATE,
-          },
+        stream = await openMicrophone({
+          ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: MONITOR_CHANNELS,
+          sampleRate: MONITOR_SAMPLE_RATE,
         });
         if (cancelled) return teardown();
 

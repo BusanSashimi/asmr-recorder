@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { defaultRecordingConfig, defaultSectionState, defaultExternalRecordingConfig, OUTPUT_RESOLUTIONS } from "@/types/recording";
+import { microphoneSettled, openMicrophone } from "@/lib/microphone";
 import { hasMediaApi } from "@/lib/utils";
 import { useAudioMonitor, type AudioMonitorState } from "@/hooks/use-audio-monitor";
 import { useSystemAudioMonitor } from "@/hooks/use-system-audio-monitor";
@@ -162,7 +163,7 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
       // Request audio + video permission so enumerateDevices returns full deviceIds
       if (hasMediaApi("getUserMedia")) {
         await Promise.allSettled([
-          navigator.mediaDevices.getUserMedia({ audio: true }).then(s => s.getTracks().forEach(t => t.stop())),
+          openMicrophone(true).then(s => s.getTracks().forEach(t => t.stop())),
           navigator.mediaDevices.getUserMedia({ video: true }).then(s => s.getTracks().forEach(t => t.stop())),
         ]);
       }
@@ -231,6 +232,8 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
     preparingRef.current = true;
     setIsPreparingCapture(true);
     try {
+      // The audio clock times both tracks, so do not start while it can still pause.
+      if (externalConfig.captureMic || externalConfig.captureSystemAudio) await microphoneSettled();
       await prepareNativeScreens(externalConfig);
       if (!computeSlots(externalConfig.layout, externalConfig).some(slot => currentSections.current[slot.section].source !== null)) {
         throw new Error("Add a source to the current layout before recording.");

@@ -54,6 +54,8 @@ dirs = "5.0"
 [target.'cfg(target_os = "macos")'.dependencies]
 # 1.5.4 fixes cross-stream frame/audio delivery (upstream #135 / #136).
 screencapturekit = { version = "1.5.4", features = ["async", "macos_14_0"] }
+# WebKit setting without a public API (keep_running_when_hidden in lib.rs)
+objc2 = "0.6"
 # ImageIO JPEG encoding of captured frames (jpeg_macos.rs)
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFData", "CFDictionary", "CFNumber", "CFString"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGColorSpace", "CGDataProvider", "CGImage"] }

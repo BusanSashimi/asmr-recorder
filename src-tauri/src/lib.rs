@@ -159,6 +159,23 @@ fn save_media_recording(request: tauri::ipc::Request<'_>) -> Result<String, Stri
     Ok(path_str)
 }
 
+/// Keep the page at full speed while its window is covered, minimised or on another Space.
+/// Otherwise App Nap slows it after about 30 s, and a recording drops from 30 to 10 fps and
+/// loses sound. Only this private WebKit setting prevents it; without it nothing else changes.
+#[cfg(target_os = "macos")]
+fn keep_running_when_hidden(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    use objc2::{msg_send, rc::Retained, runtime::AnyObject, sel};
+    window.with_webview(|webview| unsafe {
+        let webview = &*webview.inner().cast::<AnyObject>();
+        let configuration: Retained<AnyObject> = msg_send![webview, configuration];
+        let preferences: Retained<AnyObject> = msg_send![&configuration, preferences];
+        let setter = sel!(_setPageVisibilityBasedProcessSuppressionEnabled:);
+        if msg_send![&preferences, respondsToSelector: setter] {
+            let _: () = msg_send![&preferences, _setPageVisibilityBasedProcessSuppressionEnabled: false];
+        }
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let screen_stream_state = Arc::new(ScreenStreamState::default());
@@ -174,6 +191,9 @@ pub fn run() {
             app.manage(editor);
             #[cfg(target_os = "macos")]
             {
+                if let Some(window) = app.get_webview_window("main") {
+                    keep_running_when_hidden(&window)?;
+                }
                 // AppKit's predefined Quit calls terminate: directly, bypassing
                 // Tauri ExitRequested. Route Cmd-Q through the document guard.
                 use tauri::menu::{Menu, MenuItem, MenuItemKind};

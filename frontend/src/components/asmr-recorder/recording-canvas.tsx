@@ -1,4 +1,6 @@
-import { nextFrameTick, recordingTimestampUs } from "@/lib/recording-clock";
+import { startFrameTicks } from "@/lib/frame-ticker";
+import { openMicrophone } from "@/lib/microphone";
+import { recordingTimestampUs } from "@/lib/recording-clock";
 import { recordingFileStream, type Attempt } from "@/lib/recording-file";
 import { ENCODE_WORKLET_CODE } from "@/lib/encode-worklet";
 import {
@@ -264,7 +266,7 @@ export const RecordingCanvas = forwardRef<
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
-  const frameIntervalRef = useRef<number | null>(null);
+  const stopFrameTicksRef = useRef<(() => void) | null>(null);
   const droppedFrameCountRef = useRef<number>(0);
   const encodeQueueLimitRef = useRef(4); // updated at record start via encodeQueueLimit()
   const recordingStartTimeRef = useRef<number>(0);
@@ -751,17 +753,15 @@ export const RecordingCanvas = forwardRef<
           const micStream =
             monitorTrack?.readyState === "live"
               ? new MediaStream([monitorTrack.clone()])
-              : await navigator.mediaDevices.getUserMedia({
-                  audio: {
-                    ...(micDeviceIdRef.current
-                      ? { deviceId: { exact: micDeviceIdRef.current } }
-                      : {}),
-                    echoCancellation: false,
-                    noiseSuppression: false,
-                    autoGainControl: false,
-                    channelCount: AUDIO_NUM_CHANNELS,
-                    sampleRate: AUDIO_SAMPLE_RATE,
-                  },
+              : await openMicrophone({
+                  ...(micDeviceIdRef.current
+                    ? { deviceId: { exact: micDeviceIdRef.current } }
+                    : {}),
+                  echoCancellation: false,
+                  noiseSuppression: false,
+                  autoGainControl: false,
+                  channelCount: AUDIO_NUM_CHANNELS,
+                  sampleRate: AUDIO_SAMPLE_RATE,
                 });
           audioStreams.push(micStream);
 
@@ -1571,28 +1571,9 @@ export const RecordingCanvas = forwardRef<
           `[RecordingCanvas] Recording started (${method}): ${width}x${height} @ ${fps}fps${audioTrack ? " + audio" : ""}`,
         );
 
-        // Composite frames at the target frame rate.
-        // requestAnimationFrame gives display-synchronized timing; nextFrameTick
-        // picks the ticks that keep the average at the target frame rate.
-        const intervalMs = 1000 / fps;
-        let lastRenderTime = 0;
-        const rAFLoop = (timestamp: number) => {
-          if (frameIntervalRef.current === null) return;
-          const tick = nextFrameTick(timestamp, lastRenderTime, intervalMs);
-          if (tick !== null) {
-            lastRenderTime = tick;
-            try {
-              updateFrame();
-            } catch (error) {
-              console.error(
-                `[RecordingCanvas] Error in frame loop at frame ${frameCountRef.current}:`,
-                error,
-              );
-            }
-          }
-          frameIntervalRef.current = window.requestAnimationFrame(rAFLoop);
-        };
-        frameIntervalRef.current = window.requestAnimationFrame(rAFLoop);
+        // Composite frames at the target frame rate, also while the window is
+        // covered (requestAnimationFrame would stop).
+        stopFrameTicksRef.current = startFrameTicks(1000 / fps, updateFrame);
 
         // Watchdog to detect stalls
         watchdogIntervalRef.current = window.setInterval(() => {
@@ -1635,10 +1616,8 @@ export const RecordingCanvas = forwardRef<
         await initialization;
         console.log(`[RecordingCanvas] Cleanup - stopping recording`);
 
-        if (frameIntervalRef.current !== null) {
-          window.cancelAnimationFrame(frameIntervalRef.current);
-          frameIntervalRef.current = null;
-        }
+        stopFrameTicksRef.current?.();
+        stopFrameTicksRef.current = null;
         if (watchdogIntervalRef.current !== null) {
           clearInterval(watchdogIntervalRef.current);
           watchdogIntervalRef.current = null;

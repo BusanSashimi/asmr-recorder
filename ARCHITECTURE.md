@@ -14,6 +14,10 @@ Rust recording pipeline was deleted — see
 2. **Encode** — canvas frames are encoded in-browser by the WebCodecs `VideoEncoder` (H.264);
    mic/system audio is encoded by `AudioEncoder` (AAC). Frames are encoded at full resolution
    (no downscaling), in `recording-canvas.tsx`.
+   The frame loop is timed by a worker (`frontend/src/lib/frame-ticker.ts`) because WebKit stops
+   `requestAnimationFrame` while the window is covered, minimised or on another Space.
+   `keep_running_when_hidden` (`src-tauri/src/lib.rs`) also stops App Nap from slowing the page
+   down in that state; it uses a private WebKit setting because no public one has this effect.
 3. **Mux** — encoded packets are muxed to MP4 with **`mediabunny`** (`Output` +
    `Mp4OutputFormat` + `EncodedVideo/AudioPacketSource`). mediabunny is the project's single
    muxer for both recording and trimming — the previously-used `mp4-muxer` was migrated off and
@@ -42,6 +46,10 @@ mediabunny exactly as it did to mp4-muxer.
 `getUserMedia` (mic) works in WKWebView, but `getDisplayMedia` (screen **and** system audio) is
 blocked — so screen and system audio are captured natively via ScreenCaptureKit and streamed to
 the frontend over Tauri `Channel`s.
+
+Opening a microphone pauses every `AudioContext` clock several times during the next 5 s, and that
+clock times both tracks. Every mic is therefore opened with `openMicrophone`
+(`frontend/src/lib/microphone.ts`), and Record stays in "Preparing…" until the last one has settled.
 
 | Module (`src-tauri/src/`) | Responsibility |
 | ------------------------- | -------------- |
