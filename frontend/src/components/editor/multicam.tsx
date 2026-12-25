@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { useEditor } from "@/contexts/editor-state";
+import { useEditor, usePanelVisible } from "@/contexts/editor-state";
 import { integer } from "@/lib/editor-time";
 import { Button } from "@/components/ui/button";
 import { CommandsPanel } from "./commands";
@@ -64,6 +64,7 @@ export function MulticamPanel({ time }: { time: string }) {
                     item={data.source}
                     angle={Number(c.angle)}
                     time={data.sourceTime}
+                    version={snapshot?.revision}
                   />
                   <span className="block p-1 truncate">
                     {Number(c.angle) + 1} · {c.name}
@@ -150,24 +151,31 @@ function Angle({
   item,
   angle,
   time,
+  version,
 }: {
   item: string;
   angle: number;
   time: string;
+  version?: string;
 }) {
+  const visible = usePanelVisible();
   const canvas = useRef<HTMLCanvasElement>(null),
-    latest = useRef(time),
+    latest = useRef({ time, version }),
     busy = useRef(false);
-  latest.current = time;
+  latest.current = { time, version };
   useEffect(() => {
+    if (!visible) return;
+    let drawn = "";
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
     const frame = async () => {
-      if (!busy.current) {
+      const { time, version } = latest.current;
+      const key = `${time}:${version}`;
+      if (!busy.current && key !== drawn) {
         busy.current = true;
         try {
           const raw = await invoke<ArrayBuffer>("editor_frame", {
-            time: latest.current,
+            time,
             width: 160,
             item,
             angle,
@@ -188,6 +196,7 @@ function Angle({
                 0,
                 0,
               );
+            drawn = key;
           }
         } catch {
           /* skip a busy preview; retry on the next cycle */
@@ -208,7 +217,7 @@ function Angle({
       live = false;
       clearTimeout(timer);
     };
-  }, [item, angle]);
+  }, [item, angle, visible]);
   return (
     <canvas
       ref={canvas}

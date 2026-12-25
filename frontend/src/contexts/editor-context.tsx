@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -9,18 +10,33 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { EditorContext } from "./editor-state";
 import { toast } from "@/hooks/use-toast";
-import type { EditorSnapshot, EffectDefinition, Params } from "@/types/editor";
+import { completeSnapshot } from "@/lib/editor-snapshot";
+import type {
+  CommandSpec,
+  EffectDefinition,
+  NativeSnapshot,
+  Params,
+} from "@/types/editor";
+
+// These can bring back or swap a media file without changing its entry in the project.
+const CHANGES_MEDIA = /^(media\.|file\.(open|revert|recover)$)/;
 
 export function EditorProvider({ children }: { children: ReactNode }) {
-  const [snapshot, setSnapshot] = useState<EditorSnapshot | null>(null);
+  const [native, setNative] = useState<NativeSnapshot | null>(null);
+  const [specs, setSpecs] = useState<CommandSpec[]>([]);
+  const [mediaEpoch, setMediaEpoch] = useState(0);
+  const snapshot = useMemo(
+    () => native && completeSnapshot(native, specs, mediaEpoch),
+    [native, specs, mediaEpoch],
+  );
   const [effects, setEffects] = useState<EffectDefinition[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(0);
-  const snapshotRef = useRef(snapshot);
+  const snapshotRef = useRef(native);
   const queue = useRef<Promise<unknown>>(Promise.resolve());
-  const update = useCallback((value: EditorSnapshot) => {
+  const update = useCallback((value: NativeSnapshot) => {
     snapshotRef.current = value;
-    setSnapshot(value);
+    setNative(value);
   }, []);
   const refresh = useCallback(async () => {
     if (!isTauri()) {
@@ -29,17 +45,23 @@ export function EditorProvider({ children }: { children: ReactNode }) {
     }
     try {
       await queue.current.catch(() => {});
-      update(await invoke<EditorSnapshot>("editor_snapshot"));
+      const value = await invoke<NativeSnapshot | null>("editor_snapshot", {
+        known: snapshotRef.current?.stamp ?? null,
+      });
+      if (value) update(value);
     } catch (e) {
       setError(String(e));
     }
   }, [update]);
   useEffect(() => {
     void refresh();
-    if (isTauri())
-      void invoke<EffectDefinition[]>("editor_effects")
-        .then(setEffects)
-        .catch((e) => setError(String(e)));
+    if (!isTauri()) return;
+    void invoke<EffectDefinition[]>("editor_effects")
+      .then(setEffects)
+      .catch((e) => setError(String(e)));
+    void invoke<CommandSpec[]>("editor_commands")
+      .then(setSpecs)
+      .catch((e) => setError(String(e)));
   }, [refresh]);
 
   const execute = useCallback(
@@ -51,13 +73,14 @@ export function EditorProvider({ children }: { children: ReactNode }) {
           try {
             const response = await invoke<{
               result: unknown;
-              snapshot: EditorSnapshot;
+              snapshot: NativeSnapshot;
             }>("editor_execute", {
               command,
               params,
               revision: snapshotRef.current?.revision ?? null,
             });
             update(response.snapshot);
+            if (CHANGES_MEDIA.test(command)) setMediaEpoch((n) => n + 1);
             setError(null);
             const result = response.result as { errors?: string[] } | null;
             if (result?.errors?.length)
@@ -69,7 +92,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
             return response.result;
           } catch (e) {
             try {
-              update(await invoke<EditorSnapshot>("editor_snapshot"));
+              update(await invoke<NativeSnapshot>("editor_snapshot"));
             } catch {
               /* preserve original operation error */
             }
@@ -97,7 +120,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
         .then(async () => {
           try {
             update(
-              await invoke<EditorSnapshot>("editor_import_take", { path }),
+              await invoke<NativeSnapshot>("editor_import_take", { path }),
             );
             setError(null);
           } catch (e) {

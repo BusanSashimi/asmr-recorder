@@ -5,21 +5,27 @@ const frames = new Map<string, ArrayBuffer>();
 export function FramePreview({
   item,
   time,
-  revision,
+  version,
+  hold = false,
   label = "Media thumbnail",
   width = 160,
 }: {
   item?: string;
   time: string;
-  revision: string;
+  /** Changes when the picture may have: see `mediaVersion`, or the project revision. */
+  version: string;
+  /** Wait with new pictures; decoding them delays playback. */
+  hold?: boolean;
   label?: string;
   width?: number;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
+  const drawn = useRef("");
   useEffect(() => {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
-    const key = `${revision}:${item ?? "program"}:${time}:${width}`;
+    const key = `${version}:${item ?? "program"}:${time}:${width}`;
+    if (drawn.current === key || (hold && !frames.has(key))) return;
     const render = async () => {
       try {
         const raw =
@@ -48,6 +54,7 @@ export function FramePreview({
             0,
             0,
           );
+        drawn.current = key;
       } catch (e) {
         if (!disposed && String(e).includes("busy"))
           timer = setTimeout(() => {
@@ -62,7 +69,7 @@ export function FramePreview({
       disposed = true;
       clearTimeout(timer);
     };
-  }, [item, time, revision, width]);
+  }, [item, time, version, width, hold]);
   return (
     <canvas
       ref={canvas}

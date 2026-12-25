@@ -1,11 +1,13 @@
 export type Integer = string;
 export type Params = Record<string, unknown>;
-export interface Command {
+export interface CommandSpec {
   id: string;
   label: string;
   menu: string[];
   shortcut: string | null;
   params: string;
+}
+export interface Command extends CommandSpec {
   enabled: boolean;
   reason: string | null;
 }
@@ -139,6 +141,7 @@ export interface MediaItem {
   name: string;
   kind: {
     Sequence?: Sequence;
+    Subclip?: { parent: Integer };
     Media?: {
       proxy?: { File?: { path: string } };
       source: { File?: { path: string } };
@@ -152,6 +155,9 @@ export interface MediaItem {
   };
 }
 export interface EditorSnapshot {
+  stamp: string;
+  /** Goes up when a command may have changed what the media files themselves show. */
+  mediaEpoch: number;
   revision: Integer;
   dirty: boolean;
   path: string | null;
@@ -197,3 +203,8 @@ export interface EditorSnapshot {
   history: { undo: string[]; redo: string[] };
   recovery: { id: string; name?: string; path?: string }[];
 }
+/** What the native side sends; `completeSnapshot` adds the rest. */
+export type NativeSnapshot = Omit<
+  EditorSnapshot,
+  "commands" | "sequence" | "mediaEpoch"
+> & { disabled: Record<string, string> };

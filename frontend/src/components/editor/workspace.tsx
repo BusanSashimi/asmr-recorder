@@ -1,5 +1,5 @@
 import {
-  createContext,
+  memo,
   useContext,
   useCallback,
   useEffect,
@@ -7,11 +7,18 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ReactNode,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, Save, Undo2, Redo2, Upload } from "lucide-react";
-import { useEditor } from "@/contexts/editor-state";
+import {
+  EditorContext,
+  PanelVisibleContext,
+  TransportContext,
+  useEditor,
+  usePlayhead,
+} from "@/contexts/editor-state";
 import { Button } from "@/components/ui/button";
 import { EditorTimeline } from "./timeline";
 import { EditorViewer, SourceViewer } from "./viewer";
@@ -65,48 +72,55 @@ const panels = {
 };
 type Panel = keyof typeof panels;
 const workspaces = ["Assembly", "Editing", "Color", "Effects", "Audio"];
-const DockContext = createContext<{
-  time: string;
-  seek: ProgramTransport["seek"];
-  transport: ProgramTransport;
-} | null>(null);
-function DockPanel({ api }: IDockviewPanelProps) {
-  const ctx = useContext(DockContext)!;
-  const p = api.id as Panel;
-  switch (p) {
+function AtPlayhead({ children }: { children: (time: string) => ReactNode }) {
+  return children(usePlayhead());
+}
+// Redrawn only when it opens; the panels follow the project and the playhead themselves.
+const PanelContent = memo(function PanelContent({ id }: { id: Panel }) {
+  const transport = useContext(TransportContext)!;
+  switch (id) {
     case "program":
       return (
-        <EditorViewer
-          time={ctx.time}
-          programTransport={ctx.transport}
-        />
+        <AtPlayhead>
+          {(time) => <EditorViewer time={time} programTransport={transport} />}
+        </AtPlayhead>
       );
     case "source":
       return <SourceViewer />;
     case "timeline":
-      return <EditorTimeline time={ctx.time} onSeek={ctx.seek} />;
+      return (
+        <AtPlayhead>
+          {(time) => <EditorTimeline time={time} onSeek={transport.seek} />}
+        </AtPlayhead>
+      );
     case "media":
       return <MediaBrowser />;
     case "effects":
       return <EffectsBrowser />;
     case "inspector":
-      return <EffectInspector time={ctx.time} />;
+      return (
+        <AtPlayhead>{(time) => <EffectInspector time={time} />}</AtPlayhead>
+      );
     case "color":
-      return <EffectInspector time={ctx.time} colorOnly />;
+      return (
+        <AtPlayhead>
+          {(time) => <EffectInspector time={time} colorOnly />}
+        </AtPlayhead>
+      );
     case "multicam":
-      return <MulticamPanel time={ctx.time} />;
+      return <AtPlayhead>{(time) => <MulticamPanel time={time} />}</AtPlayhead>;
     case "masks":
-      return <MasksPanel time={ctx.time} />;
+      return <AtPlayhead>{(time) => <MasksPanel time={time} />}</AtPlayhead>;
     case "scopes":
-      return <ScopesPanel time={ctx.time} />;
+      return <AtPlayhead>{(time) => <ScopesPanel time={time} />}</AtPlayhead>;
     case "transcript":
-      return <TranscriptPanel onSeek={ctx.seek} />;
+      return <TranscriptPanel onSeek={transport.seek} />;
     case "narration":
-      return <NarrationPanel time={ctx.time} />;
+      return <AtPlayhead>{(time) => <NarrationPanel time={time} />}</AtPlayhead>;
     case "mixer":
       return <MixerPanel />;
     case "text":
-      return <TextPanel time={ctx.time} />;
+      return <AtPlayhead>{(time) => <TextPanel time={time} />}</AtPlayhead>;
     case "history":
       return <HistoryPanel />;
     case "actions":
@@ -114,20 +128,46 @@ function DockPanel({ api }: IDockviewPanelProps) {
     case "export":
       return <JobsPanel />;
     case "graphics":
-      return <GraphicsPanel time={ctx.time} />;
+      return <AtPlayhead>{(time) => <GraphicsPanel time={time} />}</AtPlayhead>;
     case "interchange":
       return <InterchangePanel />;
     case "comparison":
-      return <ComparisonPanel time={ctx.time} />;
+      return <AtPlayhead>{(time) => <ComparisonPanel time={time} />}</AtPlayhead>;
     case "trim":
       return <TrimPanel />;
     case "proxies":
       return <ProxiesPanel />;
     case "markers":
-      return <MarkersPanel time={ctx.time} onSeek={ctx.seek} />;
+      return (
+        <AtPlayhead>
+          {(time) => <MarkersPanel time={time} onSeek={transport.seek} />}
+        </AtPlayhead>
+      );
     default:
-      return <CommandsPanel category={p} />;
+      return <CommandsPanel category={id} />;
   }
+});
+function DockPanel({ api }: IDockviewPanelProps) {
+  const editor = useEditor();
+  const subscribe = useCallback(
+    (changed: () => void) => {
+      const subscription = api.onDidVisibilityChange(changed);
+      return () => subscription.dispose();
+    },
+    [api],
+  );
+  const visible = useSyncExternalStore(subscribe, () => api.isVisible);
+  // Behind another tab a panel keeps what it last showed, so edits do not redraw it or make it
+  // query the engine.
+  const [shown, setShown] = useState(editor);
+  if (visible && shown !== editor) setShown(editor);
+  return (
+    <PanelVisibleContext.Provider value={visible}>
+      <EditorContext.Provider value={shown}>
+        <PanelContent id={api.id as Panel} />
+      </EditorContext.Provider>
+    </PanelVisibleContext.Provider>
+  );
 }
 const dockComponents = { panel: DockPanel };
 function preset(api: DockviewApi, name: string) {
@@ -212,11 +252,6 @@ export function EditingWorkspace() {
     [snapshot?.path, sequenceId],
   );
   useEffect(() => () => transport.cancel(), [transport]);
-  const program = useSyncExternalStore(transport.subscribe, transport.getSnapshot);
-  const time = program.time ?? (sequenceId
-    ? (snapshot?.state.playheads[sequenceId] ?? "0")
-    : "0");
-  const seek = transport.seek;
   const [exportOpen, setExportOpen] = useState(false);
   const report = (p: Promise<unknown>) => {
     void p.catch(() => {});
@@ -584,7 +619,7 @@ export function EditingWorkspace() {
           </Button>
         </div>
       )}
-      <DockContext.Provider value={{ time, seek, transport }}>
+      <TransportContext.Provider value={transport}>
         <div className="editor-dock-area">
           <DockviewReact
             components={dockComponents}
@@ -605,7 +640,7 @@ export function EditingWorkspace() {
             }}
           />
         </div>
-      </DockContext.Provider>
+      </TransportContext.Provider>
       {!snapshot?.sequence && (
         <div className="flex justify-center gap-2 p-2">
           <Button onClick={() => report(importFiles())}>Import Media…</Button>

@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { useEditor } from "@/contexts/editor-state";
+import {
+  useEditor,
+  usePanelVisible,
+  usePlaying,
+} from "@/contexts/editor-state";
 import { integer } from "@/lib/editor-time";
 import { Button } from "@/components/ui/button";
 import { NumberField, ParameterControl } from "./effects";
@@ -32,6 +36,8 @@ export function MixerPanel() {
     [meters, setMeters] = useState<Record<string, number[]>>({}),
     [error, setError] = useState("");
   const sequenceId = snapshot?.state.active_sequence;
+  const visible = usePanelVisible();
+  const playing = usePlaying();
   useEffect(() => {
     if (!sequenceId) return;
     let live = true;
@@ -47,6 +53,7 @@ export function MixerPanel() {
     };
   }, [query, snapshot?.revision, sequenceId]);
   useEffect(() => {
+    if (!visible || !playing) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
@@ -66,7 +73,7 @@ export function MixerPanel() {
       live = false;
       clearTimeout(timer);
     };
-  }, [query]);
+  }, [query, visible, playing]);
   const run = (id: string, p = {}) => {
     void execute(id, p).catch((e) => setError(String(e)));
   };
@@ -91,7 +98,7 @@ export function MixerPanel() {
             role="img"
             aria-label={`${t.name} audio levels`}
           >
-            {(meters[t.id] ?? [0, 0]).map((v, i) => (
+            {((playing && meters[t.id]) || [0, 0]).map((v, i) => (
               <div
                 key={i}
                 className="flex-1 bg-fill rounded-sm overflow-hidden"

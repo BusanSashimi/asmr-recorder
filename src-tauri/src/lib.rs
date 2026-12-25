@@ -234,6 +234,7 @@ pub fn run() {
             editor::editor_transport,
             editor::editor_shutdown,
             editor::editor_query,
+            editor::editor_commands,
             screen::list_displays,
             screen_preview::capture_display_preview,
             screen_preview::open_screen_recording_settings,

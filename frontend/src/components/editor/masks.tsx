@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { FramePreview } from "./frame-preview";
 import { useEditor } from "@/contexts/editor-state";
+import { mediaVersion } from "@/lib/editor-snapshot";
 import { integer, seconds, tickAtSeconds } from "@/lib/editor-time";
 import { Button } from "@/components/ui/button";
 import { NumberField } from "./effects";
@@ -161,7 +162,7 @@ export function MasksPanel({ time }: { time: string }) {
               <FramePreview
                 item={itemId}
                 time={sourceTime}
-                revision={snapshot.revision}
+                version={mediaVersion(snapshot, itemId)}
                 width={480}
                 label="Mask source frame"
               />

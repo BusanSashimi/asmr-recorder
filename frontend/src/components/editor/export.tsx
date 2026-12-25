@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
-import { useEditor } from "@/contexts/editor-state";
+import { useEditor, usePanelVisible } from "@/contexts/editor-state";
 import { integer } from "@/lib/editor-time";
 import { Button } from "@/components/ui/button";
 import {
@@ -159,11 +159,13 @@ interface QueueItem {
 }
 export function JobsPanel() {
   const { snapshot, execute, query } = useEditor();
+  const visible = usePanelVisible();
   const [queue, setQueue] = useState<{ running: boolean; items: QueueItem[] }>({
     running: false,
     items: [],
   });
   useEffect(() => {
+    if (!visible) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
@@ -183,7 +185,7 @@ export function JobsPanel() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [query]);
+  }, [query, visible]);
   const run = (id: string, params = {}) => {
     void execute(id, params).catch(() => {});
   };

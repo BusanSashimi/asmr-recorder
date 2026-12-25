@@ -13,7 +13,8 @@ import {
   VolumeX,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { useEditor } from "@/contexts/editor-state";
+import { useEditor, usePlaying } from "@/contexts/editor-state";
+import { mediaVersion } from "@/lib/editor-snapshot";
 import {
   frameTick,
   integer,
@@ -33,6 +34,7 @@ export function EditorTimeline({
   onSeek: (time: string, options?: { flush?: boolean }) => void;
 }) {
   const { snapshot, execute } = useEditor();
+  const playing = usePlaying();
   const [transition, setTransition] = useState<string | null>(null);
   const [zoom, setZoom] = useState(60);
   const [tool, setTool] = useState("select");
@@ -339,6 +341,7 @@ export function EditorTimeline({
                       selection={selected}
                       selected={selected.includes(clip.id)}
                       rate={seq.settings.frame_rate}
+                      playing={playing}
                       onCommand={run}
                     />
                   ))}
@@ -408,7 +411,9 @@ function TimelineClip({
   snap,
   tracks,
   selection,
+  playing,
 }: {
+  playing: boolean;
   tool: string;
   time: string;
   snap: boolean;
@@ -582,7 +587,8 @@ function TimelineClip({
           <FramePreview
             item={clip.item}
             time={clip.source_in}
-            revision={snapshot.revision}
+            version={mediaVersion(snapshot, clip.item)}
+            hold={playing}
           />
         </div>
       )}
@@ -594,7 +600,7 @@ function TimelineClip({
             seconds(clip.duration) * Math.abs(clip.speed),
           ).toString()}
           stream={Number(clip.audio_stream ?? 0)}
-          revision={snapshot.revision}
+          version={mediaVersion(snapshot, clip.item)}
           reverse={clip.reverse}
           gain={clip.gain_db}
         />
