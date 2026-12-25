@@ -50,6 +50,8 @@ the frontend over Tauri `Channel`s.
 Opening a microphone pauses every `AudioContext` clock several times during the next 5 s, and that
 clock times both tracks. Every mic is therefore opened with `openMicrophone`
 (`frontend/src/lib/microphone.ts`), and Record stays in "Preparing…" until the last one has settled.
+Listing devices does not open one: the list is read once the mic monitor runs, and only the camera
+dialog opens a camera to learn the camera names.
 
 | Module (`src-tauri/src/`) | Responsibility |
 | ------------------------- | -------------- |
@@ -116,6 +118,23 @@ ScreenCaptureKit uses Swift interop, so the binary must be launched with
 preceding keyframe, with an opt-in frame-accurate mode that re-encodes only the leading partial
 GOP. Export reuses the same raw-byte `save_media_recording` IPC. See
 [ai-dev/doc/trim-editor-v2-multisegment.md](ai-dev/doc/trim-editor-v2-multisegment.md).
+
+## Editing Mode
+
+`frontend/src/components/editor/` is the UI and `src-tauri/src/editor.rs` the bridge to the pinned
+FilmCraft engine (see [docs/filmcraft-migration.md](docs/filmcraft-migration.md)). To keep playback
+smooth:
+
+- **Snapshot** — `editor_snapshot` returns nothing when the `stamp` the frontend already has is still
+  right. The stamp covers everything the UI shows except playheads, which follow the transport. The
+  command list is fetched once (`editor_commands`); `completeSnapshot`
+  (`frontend/src/lib/editor-snapshot.ts`) puts the pieces together.
+- **Hidden panels** — dockview keeps a panel mounted behind another tab. Its editor context is frozen
+  until it is shown again, and a panel with its own timer or queries has to stop them when
+  `usePanelVisible()` is false.
+- **Playhead** — only components that call `usePlayhead()` redraw while it moves.
+- **Pictures** — thumbnails and waveforms of a media file are cached by `mediaVersion`, not by the
+  project revision, so an edit does not load them again.
 
 ## Distribution
 
