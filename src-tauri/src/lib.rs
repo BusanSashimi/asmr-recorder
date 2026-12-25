@@ -12,6 +12,8 @@ mod recording_file;
 mod screen;
 mod latest_frame;
 #[cfg(target_os = "macos")]
+mod jpeg_macos;
+#[cfg(target_os = "macos")]
 mod screen_frame_status;
 mod screen_preview;
 mod screen_stream;

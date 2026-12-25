@@ -46,6 +46,7 @@ the frontend over Tauri `Channel`s.
 | Module (`src-tauri/src/`) | Responsibility |
 | ------------------------- | -------------- |
 | `screen_stream.rs`        | SCK screen frames → JPEG → frontend over a `Channel` (with ack backpressure) |
+| `jpeg_macos.rs`           | JPEG encoding of those frames with ImageIO (the `image` crate remains for resized frames and other platforms) |
 | `recording_file.rs`       | The MP4 being recorded: open, write at a position, finish, discard |
 | `system_audio_stream.rs`  | SCK system / per-app audio → interleaved PCM over a `Channel` |
 | `screen.rs` / `system_audio.rs` | Capture config + cfg-gated platform selection (macOS → `screencapturekit`; non-macOS → `cpal`/`scrap` fallback stubs) |
