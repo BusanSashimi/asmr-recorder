@@ -13,6 +13,7 @@ const MONITOR_CHANNELS = 2;
 const IDLE: AudioMonitorState = {
   active: false,
   error: null,
+  stream: null,
   analyserL: null,
   analyserR: null,
   analyserMix: null,
@@ -103,7 +104,7 @@ export function useSystemAudioMonitor(
         ctx.resume().catch(() => {});
 
         if (cancelled) return teardown();
-        setState({ active: true, error: null, analyserL, analyserR, analyserMix });
+        setState({ active: true, error: null, stream: null, analyserL, analyserR, analyserMix });
       } catch (e) {
         if (!cancelled) setState({ ...IDLE, error: String(e) });
         teardown();

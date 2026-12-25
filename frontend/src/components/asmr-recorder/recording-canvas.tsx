@@ -1,4 +1,5 @@
-import { recordingTimestampUs } from "@/lib/recording-clock";
+import { nextFrameTick, recordingTimestampUs } from "@/lib/recording-clock";
+import { recordingFileStream, type Attempt } from "@/lib/recording-file";
 import { ENCODE_WORKLET_CODE } from "@/lib/encode-worklet";
 import {
   useEffect,
@@ -10,7 +11,6 @@ import {
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type {
   Output,
-  BufferTarget,
   EncodedVideoPacketSource,
   EncodedAudioPacketSource,
 } from "mediabunny";
@@ -59,6 +59,8 @@ interface RecordingCanvasProps {
   captureMic: boolean;
   /** Device ID of the mic to use (undefined = OS default) */
   micDeviceId?: string;
+  /** Mic stream already open for the level meter; cloned instead of reopening the mic */
+  micMonitorStream: MediaStream | null;
   /** Whether to capture system audio */
   captureSystemAudio: boolean;
   /** Bundle ID to restrict system audio to one app (undefined = whole-system mix) */
@@ -100,9 +102,12 @@ const RECORDING_SCALE = 1 / 1;
 
 // WebCodecs H.264 Baseline profile
 const H264_CODEC = "avc1.42001f";
-// Keyframe every 3 seconds. ASMR content is slow-moving so longer GOP is
-// fine; trim cuts can still land within 3s of the drag point.
-const KEYFRAME_INTERVAL_SECONDS = 3;
+// Keyframe every second. Seeking decodes from the previous keyframe, so this
+// roughly halves random-seek time in the editor compared with 3s, and lossless
+// trim cuts land within 1s of the drag point.
+const KEYFRAME_INTERVAL_SECONDS = 1;
+// Size of the pieces the MP4 is written to disk in: one every half second or so.
+const FILE_CHUNK_BYTES = 1024 * 1024;
 // Backpressure: when the WebCodecs encoder has more than this many frames still
 // queued, skip the current composite+encode tick. The limit is computed once per
 // recording session via encodeQueueLimit() and stored in encodeQueueLimitRef so
@@ -237,6 +242,7 @@ export const RecordingCanvas = forwardRef<
     getSectionSources,
     captureMic,
     micDeviceId,
+    micMonitorStream,
     captureSystemAudio,
     systemAudioApp,
     micGain,
@@ -279,7 +285,6 @@ export const RecordingCanvas = forwardRef<
   const videoEncoderRef = useRef<VideoEncoder | null>(null);
   const muxerRef = useRef<{
     output: Output;
-    target: BufferTarget;
     videoSource: EncodedVideoPacketSource;
     audioSource: EncodedAudioPacketSource | null;
     videoTail: Promise<void>;
@@ -316,6 +321,7 @@ export const RecordingCanvas = forwardRef<
   const audioLogWindowStartRef = useRef(-1); // chunk.timestamp of window start (-1 = unset)
   const captureMicRef = useRef(captureMic);
   const micDeviceIdRef = useRef(micDeviceId);
+  const micMonitorStreamRef = useRef(micMonitorStream);
   const captureSystemAudioRef = useRef(captureSystemAudio);
   const systemAudioAppRef = useRef(systemAudioApp);
   const micGainRef = useRef(micGain);
@@ -338,6 +344,7 @@ export const RecordingCanvas = forwardRef<
     onAnalysersChangedRef.current = onAnalysersChanged;
     captureMicRef.current = captureMic;
     micDeviceIdRef.current = micDeviceId;
+    micMonitorStreamRef.current = micMonitorStream;
     captureSystemAudioRef.current = captureSystemAudio;
     systemAudioAppRef.current = systemAudioApp;
     micGainRef.current = micGain;
@@ -375,6 +382,7 @@ export const RecordingCanvas = forwardRef<
     onAnalysersChanged,
     captureMic,
     micDeviceId,
+    micMonitorStream,
     captureSystemAudio,
     systemAudioApp,
     micGain,
@@ -687,6 +695,34 @@ export const RecordingCanvas = forwardRef<
   }, [saveRecording]);
 
   /**
+   * Repeat an MP4 disk step until it works. While recording it retries by itself
+   * and the take waits in memory; after Stop the user decides with Retry Save.
+   */
+  const untilWritten = useCallback<Attempt>(async (step) => {
+    for (;;) {
+      try {
+        return await step();
+      } catch (error) {
+        console.error("[Recording] Error writing video:", error);
+        if (captureReadyRef.current) {
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+          continue;
+        }
+        onFrameErrorRef.current?.(String(error));
+        await new Promise((resolve) => {
+          window.addEventListener("retryRecordingSave", resolve, { once: true });
+          window.dispatchEvent(
+            new CustomEvent("recordingSaveFailed", {
+              detail: { message: String(error), retryable: true },
+            }),
+          );
+        });
+        window.dispatchEvent(new Event("recordingSaving"));
+      }
+    }
+  }, []);
+
+  /**
    * Acquire a single mixed audio track from mic and/or system audio sources.
    * Returns null if no audio could be acquired.
    */
@@ -709,18 +745,24 @@ export const RecordingCanvas = forwardRef<
           // autoGainControl is NOT honored as a standalone constraint and
           // channelCount is unreliable — so we read back getSettings() below and
           // warn about anything the platform silently kept on.
-          const micStream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              ...(micDeviceIdRef.current
-                ? { deviceId: { exact: micDeviceIdRef.current } }
-                : {}),
-              echoCancellation: false,
-              noiseSuppression: false,
-              autoGainControl: false,
-              channelCount: AUDIO_NUM_CHANNELS,
-              sampleRate: AUDIO_SAMPLE_RATE,
-            },
-          });
+          // Clone the level meter's mic when it is open: reopening the mic
+          // pauses the audio clock mid-recording (see use-audio-monitor.ts).
+          const monitorTrack = micMonitorStreamRef.current?.getAudioTracks()[0];
+          const micStream =
+            monitorTrack?.readyState === "live"
+              ? new MediaStream([monitorTrack.clone()])
+              : await navigator.mediaDevices.getUserMedia({
+                  audio: {
+                    ...(micDeviceIdRef.current
+                      ? { deviceId: { exact: micDeviceIdRef.current } }
+                      : {}),
+                    echoCancellation: false,
+                    noiseSuppression: false,
+                    autoGainControl: false,
+                    channelCount: AUDIO_NUM_CHANNELS,
+                    sampleRate: AUDIO_SAMPLE_RATE,
+                  },
+                });
           audioStreams.push(micStream);
 
           const settings = micStream.getAudioTracks()[0]?.getSettings();
@@ -1178,10 +1220,12 @@ export const RecordingCanvas = forwardRef<
         }
         const hasAudio = audioEncoder !== null;
 
-        const target = new mb.BufferTarget();
         const output = new mb.Output({
-          format: new mb.Mp4OutputFormat({ fastStart: "in-memory" }),
-          target,
+          format: new mb.Mp4OutputFormat({ fastStart: false }),
+          target: new mb.StreamTarget(recordingFileStream(untilWritten), {
+            chunked: true,
+            chunkSize: FILE_CHUNK_BYTES,
+          }),
         });
         const videoSource = new mb.EncodedVideoPacketSource("avc");
         output.addVideoTrack(videoSource);
@@ -1196,7 +1240,6 @@ export const RecordingCanvas = forwardRef<
 
         const holder = {
           output,
-          target,
           videoSource,
           audioSource,
           videoTail: Promise.resolve(),
@@ -1272,7 +1315,7 @@ export const RecordingCanvas = forwardRef<
         return false;
       }
     },
-    [startAudioProcessing, ensureAudioContext, videoBitrate],
+    [startAudioProcessing, ensureAudioContext, untilWritten, videoBitrate],
   );
 
   /**
@@ -1529,16 +1572,15 @@ export const RecordingCanvas = forwardRef<
         );
 
         // Composite frames at the target frame rate.
-        // requestAnimationFrame gives display-synchronized timing; the drift-free
-        // accumulator (timestamp - elapsed % intervalMs) prevents missed ticks from
-        // creating debt that would otherwise burst frames on the next tick.
+        // requestAnimationFrame gives display-synchronized timing; nextFrameTick
+        // picks the ticks that keep the average at the target frame rate.
         const intervalMs = 1000 / fps;
         let lastRenderTime = 0;
         const rAFLoop = (timestamp: number) => {
           if (frameIntervalRef.current === null) return;
-          const elapsed = timestamp - lastRenderTime;
-          if (elapsed >= intervalMs - 1) {
-            lastRenderTime = timestamp - (elapsed % intervalMs);
+          const tick = nextFrameTick(timestamp, lastRenderTime, intervalMs);
+          if (tick !== null) {
+            lastRenderTime = tick;
             try {
               updateFrame();
             } catch (error) {
@@ -1628,6 +1670,10 @@ export const RecordingCanvas = forwardRef<
           const audioEncoder = audioEncoderRef.current;
           const muxer = muxerRef.current;
           if (videoEncoder && muxer) {
+            const discard = async () => {
+              await muxer.output.cancel().catch(() => {});
+              await invoke("discard_recording_file").catch(() => {});
+            };
             await (async () => {
               try {
                 progress("Finishing video…");
@@ -1641,6 +1687,7 @@ export const RecordingCanvas = forwardRef<
                 }
 
                 if (muxedChunkCountRef.current === 0) {
+                  await discard();
                   window.dispatchEvent(
                     new CustomEvent("recordingSaveFailed", {
                       detail: {
@@ -1662,21 +1709,31 @@ export const RecordingCanvas = forwardRef<
                 muxer.videoSource.close();
                 muxer.audioSource?.close();
                 await muxer.output.finalize();
-                const mp4Buffer = muxer.target.buffer as ArrayBuffer;
                 progress("Saving recording…");
-                console.log(
-                  `[WebCodecs] MP4 finalized: ${mp4Buffer.byteLength} bytes (${muxedChunkCountRef.current} chunks)`,
+                const savedPath = await untilWritten(() =>
+                  invoke<string>("finish_recording_file", undefined, {
+                    headers: {
+                      "x-recording-timing": JSON.stringify(timingRef.current),
+                    },
+                  }),
                 );
-                await saveRecording(mp4Buffer);
+                console.log(
+                  `[WebCodecs] MP4 saved: ${savedPath} (${muxedChunkCountRef.current} chunks)`,
+                );
+                window.dispatchEvent(
+                  new CustomEvent("recordingSaved", {
+                    detail: { path: savedPath },
+                  }),
+                );
               } catch (error) {
                 console.error("[WebCodecs] Error finalizing recording:", error);
                 onFrameErrorRef.current?.(String(error));
-                if (!pendingSaveRef.current)
-                  window.dispatchEvent(
-                    new CustomEvent("recordingSaveFailed", {
-                      detail: { message: String(error), retryable: false },
-                    }),
-                  );
+                await discard();
+                window.dispatchEvent(
+                  new CustomEvent("recordingSaveFailed", {
+                    detail: { message: String(error), retryable: false },
+                  }),
+                );
               }
             })();
           }
@@ -1736,7 +1793,7 @@ export const RecordingCanvas = forwardRef<
     initializeWebCodecs,
     initializeMediaRecorder,
     updateFrame,
-    saveRecording,
+    untilWritten,
   ]);
 
   // Set canvas size

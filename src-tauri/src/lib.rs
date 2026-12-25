@@ -1,3 +1,6 @@
+#[cfg(debug_assertions)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
 
@@ -5,6 +8,7 @@ mod editor;
 mod editor_playback;
 
 mod recording;
+mod recording_file;
 mod screen;
 mod latest_frame;
 #[cfg(target_os = "macos")]
@@ -14,16 +18,96 @@ mod screen_stream;
 mod system_audio;
 mod system_audio_stream;
 
+use recording_file::RecordingFile;
 use screen_stream::ScreenStreamState;
 use system_audio_stream::SystemAudioStreamState;
+
+/// Path for a new recording, named after the current time.
+fn recording_path(extension: &str) -> Result<PathBuf, String> {
+    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S_%f");
+    let filename = format!("recording_{}.{}", timestamp, extension);
+
+    // In debug/dev mode, save to test-results directory
+    #[cfg(debug_assertions)]
+    {
+        let manifest_dir = env!("CARGO_MANIFEST_DIR");
+        let test_results_dir = PathBuf::from(manifest_dir).join("../test-results");
+
+        std::fs::create_dir_all(&test_results_dir)
+            .map_err(|e| format!("Failed to create test-results directory: {}", e))?;
+
+        Ok(test_results_dir.join(&filename))
+    }
+
+    // In release mode, save to user's videos directory
+    #[cfg(not(debug_assertions))]
+    {
+        let videos_dir = dirs::video_dir().ok_or("Could not find videos directory")?;
+        Ok(videos_dir.join(&filename))
+    }
+}
+
+/// Debug builds keep the frontend's timing report next to the recording.
+#[cfg(debug_assertions)]
+fn write_timing(request: &tauri::ipc::Request<'_>, output_path: &Path) {
+    if let Some(timing) = request
+        .headers()
+        .get("x-recording-timing")
+        .and_then(|v| v.to_str().ok())
+    {
+        let _ = std::fs::write(output_path.with_extension("timing.json"), timing);
+    }
+}
+
+/// Start the file that the MP4 is written to while it is being recorded.
+#[tauri::command(async)]
+fn open_recording_file(file: tauri::State<'_, RecordingFile>) -> Result<(), String> {
+    file.open(recording_path("mp4.partial")?)
+        .map_err(|e| format!("Failed to create video file: {}", e))
+}
+
+/// Write one piece of the MP4 (raw body) at the offset in `x-position`.
+#[tauri::command(async)]
+fn write_recording_file(
+    request: tauri::ipc::Request<'_>,
+    file: tauri::State<'_, RecordingFile>,
+) -> Result<(), String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("write_recording_file expects a raw byte body".to_string());
+    };
+    let position = request
+        .headers()
+        .get("x-position")
+        .and_then(|v| v.to_str().ok()?.parse().ok())
+        .ok_or("write_recording_file expects an x-position header")?;
+    file.write(position, bytes)
+        .map_err(|e| format!("Failed to write video file: {}", e))
+}
+
+/// Give the finished MP4 its final name and return the path.
+#[tauri::command(async)]
+fn finish_recording_file(
+    #[cfg_attr(not(debug_assertions), allow(unused_variables))] request: tauri::ipc::Request<'_>,
+    file: tauri::State<'_, RecordingFile>,
+) -> Result<String, String> {
+    let output_path = recording_path("mp4")?;
+    file.finish(&output_path)
+        .map_err(|e| format!("Failed to save video file: {}", e))?;
+    #[cfg(debug_assertions)]
+    write_timing(&request, &output_path);
+    Ok(output_path.to_string_lossy().to_string())
+}
+
+/// Delete the file of a take that cannot be finished.
+#[tauri::command(async)]
+fn discard_recording_file(file: tauri::State<'_, RecordingFile>) {
+    file.discard();
+}
 
 /// Tauri command: Save media recording from frontend (WebM or MP4)
 /// Frontend handles encoding and muxing, backend just saves the file
 #[tauri::command(async)]
 fn save_media_recording(request: tauri::ipc::Request<'_>) -> Result<String, String> {
-    #[cfg(debug_assertions)]
-    use std::path::PathBuf;
-
     // Video bytes arrive as the raw IPC request body (not base64), so large
     // recordings don't hit the JS string-length limit on the way to Rust.
     let tauri::ipc::InvokeBody::Raw(video_bytes) = request.body() else {
@@ -41,28 +125,7 @@ fn save_media_recording(request: tauri::ipc::Request<'_>) -> Result<String, Stri
         "webm" // Default to webm
     };
 
-    // Generate output path
-    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S_%f");
-    let filename = format!("recording_{}.{}", timestamp, extension);
-
-    // In debug/dev mode, save to test-results directory
-    #[cfg(debug_assertions)]
-    let output_path = {
-        let manifest_dir = env!("CARGO_MANIFEST_DIR");
-        let test_results_dir = PathBuf::from(manifest_dir).join("../test-results");
-
-        std::fs::create_dir_all(&test_results_dir)
-            .map_err(|e| format!("Failed to create test-results directory: {}", e))?;
-
-        test_results_dir.join(&filename)
-    };
-
-    // In release mode, save to user's videos directory
-    #[cfg(not(debug_assertions))]
-    let output_path = {
-        let videos_dir = dirs::video_dir().ok_or("Could not find videos directory")?;
-        videos_dir.join(&filename)
-    };
+    let output_path = recording_path(extension)?;
 
     use std::io::Write;
     let temporary = output_path.with_extension(format!("{}.partial", extension));
@@ -82,13 +145,7 @@ fn save_media_recording(request: tauri::ipc::Request<'_>) -> Result<String, Stri
     }
 
     #[cfg(debug_assertions)]
-    if let Some(timing) = request
-        .headers()
-        .get("x-recording-timing")
-        .and_then(|v| v.to_str().ok())
-    {
-        let _ = std::fs::write(output_path.with_extension("timing.json"), timing);
-    }
+    write_timing(&request, &output_path);
     let path_str = output_path.to_string_lossy().to_string();
     println!(
         "[Backend-MediaRecorder] Saved {}: {} ({} bytes)",
@@ -144,6 +201,7 @@ pub fn run() {
         })
         .manage(screen_stream_state)
         .manage(system_audio_stream_state)
+        .manage(RecordingFile::default())
         .invoke_handler(tauri::generate_handler![
             editor::editor_snapshot,
             editor::editor_execute,
@@ -160,6 +218,10 @@ pub fn run() {
             recording::get_available_devices,
             recording::list_audio_apps,
             save_media_recording,
+            open_recording_file,
+            write_recording_file,
+            finish_recording_file,
+            discard_recording_file,
             screen_stream::start_screen_stream,
             screen_stream::stop_screen_stream,
             screen_stream::ack_screen_frame,

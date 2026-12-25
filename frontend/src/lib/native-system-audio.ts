@@ -25,16 +25,25 @@ const WORKLET_PROCESSOR_NAME = "ring-buffer-source";
 
 // Inline AudioWorklet ring-buffer source processor registered via a Blob URL.
 // The processor queues per-channel Float32Arrays sent from the main thread and
-// drains them into the output block on each process() call (128 frames). Overflow
-// (>64 queued chunks) drops the oldest; underflow fills with silence.
-const WORKLET_CODE = `
+// drains them into the output block on each process() call (128 frames).
+// Underflow fills with silence. Whatever is queued is how far system audio lags
+// the video, and chunks keep arriving while the audio clock is paused, so once
+// more than 200ms is waiting the oldest audio is dropped down to 80ms.
+export const RING_BUFFER_WORKLET_CODE = `
 class RingBufferSourceProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this._q = [];
     this._off = 0;
     this.port.onmessage = ({ data }) => {
-      if (this._q.length < 64) this._q.push(data);
+      this._q.push(data);
+      let queued = -this._off;
+      for (const ch of this._q) queued += ch[0].length;
+      if (queued <= sampleRate * 0.2) return;
+      while (queued - (this._q[0][0].length - this._off) >= sampleRate * 0.08) {
+        queued -= this._q.shift()[0].length - this._off;
+        this._off = 0;
+      }
     };
   }
   process(_, outputs) {
@@ -88,7 +97,7 @@ async function buildAudioSource(
   // Try AudioWorklet first. WKWebView may or may not support it; check before use.
   if (audioCtx.audioWorklet) {
     try {
-      const blob = new Blob([WORKLET_CODE], { type: "application/javascript" });
+      const blob = new Blob([RING_BUFFER_WORKLET_CODE], { type: "application/javascript" });
       const url = URL.createObjectURL(blob);
       await audioCtx.audioWorklet.addModule(url);
       URL.revokeObjectURL(url);

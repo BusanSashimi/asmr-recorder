@@ -5,12 +5,13 @@ import { hasMediaApi } from "@/lib/utils";
  * Live microphone monitor: opens the default mic and exposes AnalyserNodes that
  * the UI can read (on its own rAF) to draw level meters and a waveform.
  *
- * This is intentionally DECOUPLED from the recording pipeline (recording-canvas
- * opens its own mic at record time): the monitor owns a separate stream so the
- * verified recording path is untouched. Both use the SAME constraints (no DSP,
- * stereo, 48k — mirrors AUDIO_SAMPLE_RATE / AUDIO_NUM_CHANNELS in
- * recording-canvas.tsx) so they request identical device settings and the
- * monitor reflects what will actually be recorded.
+ * The recorder clones this stream instead of opening the mic again. On macOS
+ * every getUserMedia call makes WebKit create and, about 3s later, discard a
+ * voice-processing unit; each step restarts the audio devices and freezes every
+ * AudioContext clock for ~0.5s, which used to cut ~1s out of each recording.
+ * Constraints (no DSP, stereo, 48k) mirror AUDIO_SAMPLE_RATE /
+ * AUDIO_NUM_CHANNELS in recording-canvas.tsx, which opens its own mic only when
+ * the monitor has none.
  */
 const MONITOR_SAMPLE_RATE = 48000;
 const MONITOR_CHANNELS = 2;
@@ -20,6 +21,8 @@ export interface AudioMonitorState {
   active: boolean;
   /** Non-null if the mic could not be opened. */
   error: string | null;
+  /** The open mic stream, for the recorder to clone. Always null for system audio. */
+  stream: MediaStream | null;
   /** Per-channel time-domain analysers (left / right) for the level meter. */
   analyserL: AnalyserNode | null;
   analyserR: AnalyserNode | null;
@@ -30,6 +33,7 @@ export interface AudioMonitorState {
 const IDLE: AudioMonitorState = {
   active: false,
   error: null,
+  stream: null,
   analyserL: null,
   analyserR: null,
   analyserMix: null,
@@ -144,7 +148,7 @@ export function useAudioMonitor(enabled: boolean, deviceId?: string): AudioMonit
         }
 
         if (cancelled) return teardown();
-        setState({ active: true, error: null, analyserL, analyserR, analyserMix });
+        setState({ active: true, error: null, stream, analyserL, analyserR, analyserMix });
       } catch (e) {
         if (!cancelled) setState({ ...IDLE, error: String(e) });
         teardown();

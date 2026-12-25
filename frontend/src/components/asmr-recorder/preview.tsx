@@ -117,6 +117,7 @@ export function Preview({ isRecording = false, isActive = true }: PreviewProps) 
     setActiveSectionIndex,
     externalConfig,
     isExternalRecording,
+    audioMonitor,
     setRecordingAnalysers,
   } = useRecordingContext();
 
@@ -920,6 +921,7 @@ export function Preview({ isRecording = false, isActive = true }: PreviewProps) 
           getSectionSources={getSectionSources}
           captureMic={externalConfig.captureMic}
           micDeviceId={externalConfig.micDeviceId}
+          micMonitorStream={audioMonitor.stream}
           captureSystemAudio={externalConfig.captureSystemAudio}
           systemAudioApp={externalConfig.systemAudioApp}
           micGain={externalConfig.micGain}

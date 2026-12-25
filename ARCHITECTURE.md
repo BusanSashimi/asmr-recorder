@@ -18,12 +18,16 @@ Rust recording pipeline was deleted — see
    `Mp4OutputFormat` + `EncodedVideo/AudioPacketSource`). mediabunny is the project's single
    muxer for both recording and trimming — the previously-used `mp4-muxer` was migrated off and
    removed (see [ai-dev/doc/mp4-muxer-to-mediabunny-migration.md](ai-dev/doc/mp4-muxer-to-mediabunny-migration.md)).
-4. **Save** — the finished MP4 `ArrayBuffer` is sent to Rust's `save_media_recording` over a
-   **raw-byte** Tauri IPC (`src-tauri/src/lib.rs:15-20`, `InvokeBody::Raw`) and written to disk.
-   No base64, so there is no string-length size cap on long recordings.
+4. **Save** — the MP4 is written to disk while it is being recorded, so memory use does not grow
+   with the length of the take. `recordingFileStream` (`frontend/src/lib/recording-file.ts`) sends
+   1 MiB pieces with their file position over a **raw-byte** Tauri IPC to a `.partial` file
+   (`src-tauri/src/recording_file.rs`), which gets its final name once the take is complete. If a
+   write fails, the rest of the take waits in memory until the disk accepts it or the user presses
+   Retry Save. The MP4 index (`moov`) is at the end of the file, so a `.partial` left by a crash is
+   not playable.
 
-If WebCodecs is unavailable the canvas falls back to `MediaRecorder` (WebM); the same raw-byte
-save command handles both.
+If WebCodecs is unavailable the canvas falls back to `MediaRecorder` (WebM), which is kept in memory
+and saved in one piece by `save_media_recording`.
 
 ### The WKWebView AAC quirk
 
@@ -42,10 +46,11 @@ the frontend over Tauri `Channel`s.
 | Module (`src-tauri/src/`) | Responsibility |
 | ------------------------- | -------------- |
 | `screen_stream.rs`        | SCK screen frames → JPEG → frontend over a `Channel` (with ack backpressure) |
+| `recording_file.rs`       | The MP4 being recorded: open, write at a position, finish, discard |
 | `system_audio_stream.rs`  | SCK system / per-app audio → interleaved PCM over a `Channel` |
 | `screen.rs` / `system_audio.rs` | Capture config + cfg-gated platform selection (macOS → `screencapturekit`; non-macOS → `cpal`/`scrap` fallback stubs) |
 | `recording.rs`            | Device / running-app enumeration (`list_audio_apps`) |
-| `lib.rs`                  | Plugin + command wiring and the `save_media_recording` save command |
+| `lib.rs`                  | Plugin + command wiring, the recording-file commands and `save_media_recording` (trim export, WebM fallback) |
 | `main.rs`                 | 4-line shim → `asmr_recorder_lib::run()` |
 
 Native screen targets come from the recording layout's pixel requirements and the
