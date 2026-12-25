@@ -197,21 +197,20 @@ pub async fn stop_system_audio_stream(
     Ok(())
 }
 
-/// Acknowledge a delivered chunk, restoring one unit of backpressure credit.
+/// Acknowledge `count` delivered chunks, restoring that much backpressure credit.
 ///
-/// Call this after each chunk is enqueued into the AudioWorklet/ScriptProcessorNode.
+/// Chunks count once they are enqueued into the AudioWorklet/ScriptProcessorNode.
 /// Always ack (even on failure) so a single bad chunk can't starve the worker.
 #[tauri::command]
 pub fn ack_system_audio_chunk(
     section_index: u32,
+    count: u32,
     state: tauri::State<'_, Arc<SystemAudioStreamState>>,
 ) {
     if let Some(h) = state.streams.lock().get(&section_index) {
         let (m, cv) = &*h.credit;
         let mut c = m.lock();
-        if *c < MAX_INFLIGHT {
-            *c += 1;
-            cv.notify_one();
-        }
+        *c = MAX_INFLIGHT.min(c.saturating_add(count));
+        cv.notify_one();
     }
 }

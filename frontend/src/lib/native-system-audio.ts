@@ -22,6 +22,8 @@ export { parseAudioChunkHeader } from "./audio-wire";
  */
 
 const WORKLET_PROCESSOR_NAME = "ring-buffer-source";
+// Chunks per acknowledgement. The backend stops after MAX_INFLIGHT (8) unacknowledged ones.
+const ACK_EVERY = 4;
 
 // Inline AudioWorklet ring-buffer source processor registered via a Blob URL.
 // The processor queues per-channel Float32Arrays sent from the main thread and
@@ -226,8 +228,12 @@ export async function startNativeSystemAudioStream(
 
   const channel = new Channel<ArrayBuffer>();
 
-  const ack = () =>
-    invoke("ack_system_audio_chunk", { sectionIndex }).catch(() => {});
+  let unacked = 0;
+  const ack = () => {
+    if (++unacked < ACK_EVERY) return;
+    invoke("ack_system_audio_chunk", { sectionIndex, count: unacked }).catch(() => {});
+    unacked = 0;
+  };
 
   channel.onmessage = (buf: ArrayBuffer) => {
     const header = parseAudioChunkHeader(buf);

@@ -151,8 +151,8 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Fetch browser media devices (cameras, microphones)
-  const fetchBrowserDevices = useCallback(async () => {
+  // List browser media devices (cameras, microphones). WebKit names them only once one is opened.
+  const listBrowserDevices = useCallback(async () => {
     if (!hasMediaApi("enumerateDevices")) {
       console.warn(
         "Browser media devices unavailable: navigator.mediaDevices is missing in this webview (expected in Tauri dev over http://localhost).",
@@ -160,14 +160,6 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     try {
-      // Request audio + video permission so enumerateDevices returns full deviceIds
-      if (hasMediaApi("getUserMedia")) {
-        await Promise.allSettled([
-          openMicrophone(true).then(s => s.getTracks().forEach(t => t.stop())),
-          navigator.mediaDevices.getUserMedia({ video: true }).then(s => s.getTracks().forEach(t => t.stop())),
-        ]);
-      }
-
       const devices = await navigator.mediaDevices.enumerateDevices();
       setBrowserDevices(devices);
     } catch (err) {
@@ -175,11 +167,32 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  // For the camera dialog. Opens no microphone, because that pauses the audio clock.
+  const fetchBrowserDevices = useCallback(async () => {
+    if (hasMediaApi("getUserMedia")) {
+      await navigator.mediaDevices.getUserMedia({ video: true })
+        .then(s => s.getTracks().forEach(t => t.stop()))
+        .catch(() => {});
+    }
+    await listBrowserDevices();
+  }, [listBrowserDevices]);
+
   // Fetch devices on mount
   useEffect(() => {
     fetchDevices();
-    fetchBrowserDevices();
-  }, [fetchDevices, fetchBrowserDevices]);
+  }, [fetchDevices]);
+
+  // The microphone list is only shown while the mic is on, when the monitor has it open. If the
+  // chosen one is gone, open the default one instead so that another can be chosen.
+  useEffect(() => {
+    if (audioMonitor.active) void listBrowserDevices();
+    else if (audioMonitor.error && hasMediaApi("getUserMedia")) {
+      void openMicrophone(true)
+        .then(s => s.getTracks().forEach(t => t.stop()))
+        .catch(() => {})
+        .then(listBrowserDevices);
+    }
+  }, [audioMonitor.active, audioMonitor.error, listBrowserDevices]);
 
   // Poll recording duration while external recording is active
   useEffect(() => {
