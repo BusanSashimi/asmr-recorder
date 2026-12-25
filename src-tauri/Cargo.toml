@@ -70,3 +70,13 @@ windows-capture = "2.0.0-alpha.7"
 
 [target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
 scrap = "0.5"
+
+# The editor engine decodes, renders and mixes in its own crates. Unoptimised it is too slow to
+# judge playback in `tauri dev`.
+[profile.dev.package."*"]
+opt-level = 3
+
+# 57 -> 47 MB; crash reports lose their function names. Thin LTO made the app larger than this and
+# the engine no faster. Keep `panic = "unwind"`: editor.rs turns engine panics into error messages.
+[profile.release]
+strip = true
