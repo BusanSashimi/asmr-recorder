@@ -38,6 +38,7 @@ import {
 } from "@/lib/native-screen";
 import { isTauri, type Channel } from "@tauri-apps/api/core";
 import type { ScreenRegion } from "@/types/recording";
+import { errorMessage } from "@/lib/error-message";
 
 interface PreviewProps {
   isActive?: boolean;
@@ -117,9 +118,12 @@ export function Preview({ isRecording = false, isActive = true }: PreviewProps) 
     setActiveSectionIndex,
     externalConfig,
     isExternalRecording,
+    isPreparingCapture,
     audioMonitor,
     setRecordingAnalysers,
   } = useRecordingContext();
+  // The take records what the stage shows, so sources stay as they are from Record to Stop.
+  const sourcesLocked = isRecording || isPreparingCapture;
 
   // Build section sources for RecordingCanvas
   type SectionSourceType = {
@@ -192,7 +196,7 @@ export function Preview({ isRecording = false, isActive = true }: PreviewProps) 
     console.error("Frame capture error:", error);
     toast({
       title: "Recording error",
-      description: error,
+      description: errorMessage(error),
       variant: "destructive",
     });
   }, []);
@@ -215,7 +219,7 @@ export function Preview({ isRecording = false, isActive = true }: PreviewProps) 
   }, [sectionState.sections]);
 
   const handleSectionClick = (index: number) => {
-    if (!isActive || isRecording) return;
+    if (!isActive || sourcesLocked) return;
     sourceTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setSelectedSection(index);
     setActiveSectionIndex(index);
@@ -274,7 +278,7 @@ export function Preview({ isRecording = false, isActive = true }: PreviewProps) 
       } catch (err) {
         toast({
           title: "Screen capture failed",
-          description: String(err),
+          description: errorMessage(err),
           variant: "destructive",
         });
       }
@@ -387,7 +391,7 @@ export function Preview({ isRecording = false, isActive = true }: PreviewProps) 
         console.error("Screen capture error:", err);
         toast({
           title: "Screen capture failed",
-          description: String(err),
+          description: errorMessage(err),
           variant: "destructive",
         });
       }
@@ -427,7 +431,7 @@ export function Preview({ isRecording = false, isActive = true }: PreviewProps) 
   }, [screenPickerSection, externalConfig.frameRate, externalConfig.outputWidth, setSectionSource, setSectionStream, stopCanvasRendering, drawNativeFrame]);
 
   useEffect(() => {
-    if (!isActive || isRecording) {
+    if (!isActive || sourcesLocked) {
       setScreenPickerSection(null);
       setShowRecordModal(false);
       setShowCameraModal(false);
@@ -437,7 +441,7 @@ export function Preview({ isRecording = false, isActive = true }: PreviewProps) 
       pendingStream?.getTracks().forEach(track => track.stop());
       setPendingStream(null);
     }
-  }, [isActive, isRecording, pendingStream]);
+  }, [isActive, sourcesLocked, pendingStream]);
 
   const handleRegionConfirm = useCallback(
     (region: ScreenRegion) => {
@@ -481,7 +485,7 @@ export function Preview({ isRecording = false, isActive = true }: PreviewProps) 
           sectionRegions.current[index] = null;
           toast({
             title: "Screen capture failed",
-            description: String(err),
+            description: errorMessage(err),
             variant: "destructive",
           });
         });
@@ -605,6 +609,7 @@ export function Preview({ isRecording = false, isActive = true }: PreviewProps) 
   };
 
   const handleClearSection = (index: number) => {
+    if (sourcesLocked) return;
     // Stop canvas rendering if it was a screen capture with region
     stopCanvasRendering(index);
     sectionRegions.current[index] = null;
@@ -679,7 +684,8 @@ export function Preview({ isRecording = false, isActive = true }: PreviewProps) 
       return (
         <button
           onClick={() => handleSectionClick(index)}
-          className="w-full h-full flex flex-col items-center justify-center border border-dashed border-white/15 rounded-lg hover:bg-white/[.04] motion-safe:active:scale-[0.98] transition-[transform,background-color] duration-100 ease-out"
+          disabled={sourcesLocked}
+          className="w-full h-full flex flex-col items-center justify-center border border-dashed border-white/15 rounded-lg hover:bg-white/[.04] motion-safe:active:scale-[0.98] transition-[transform,background-color] duration-100 ease-out disabled:pointer-events-none disabled:opacity-40"
         >
           <div className="w-9 h-9 rounded-full bg-white/10 flex items-center justify-center mb-2">
             <Plus className="h-5 w-5 text-white/60" />
@@ -753,32 +759,34 @@ export function Preview({ isRecording = false, isActive = true }: PreviewProps) 
           </div>
         )}
 
-        {/* Hover controls veil */}
-        <div className="absolute inset-0 bg-black/30 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2">
-          <Button
-            variant="hud"
-            size="sm"
-            onClick={() => handleSectionClick(index)}
-          >
-            Change
-          </Button>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                variant="hud"
-                size="icon-sm"
-                aria-label="Remove source"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleClearSection(index);
-                }}
-              >
-                <X />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>Remove source</TooltipContent>
-          </Tooltip>
-        </div>
+        {/* Controls veil: on hover, and when one of its buttons has keyboard focus */}
+        {!sourcesLocked && (
+          <div className="absolute inset-0 bg-black/30 opacity-0 group-hover:opacity-100 group-has-[:focus-visible]:opacity-100 transition-opacity flex items-center justify-center gap-2">
+            <Button
+              variant="hud"
+              size="sm"
+              onClick={() => handleSectionClick(index)}
+            >
+              Change
+            </Button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="hud"
+                  size="icon-sm"
+                  aria-label="Remove source"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleClearSection(index);
+                  }}
+                >
+                  <X />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>Remove source</TooltipContent>
+            </Tooltip>
+          </div>
+        )}
 
         {/* Recording inset ring */}
         {isRecording && (

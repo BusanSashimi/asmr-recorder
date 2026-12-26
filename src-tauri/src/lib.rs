@@ -238,6 +238,7 @@ pub fn run() {
             screen::list_displays,
             screen_preview::capture_display_preview,
             screen_preview::open_screen_recording_settings,
+            screen_preview::open_microphone_settings,
             recording::get_available_devices,
             recording::list_audio_apps,
             save_media_recording,

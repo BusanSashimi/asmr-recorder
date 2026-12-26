@@ -17,6 +17,8 @@ import type {
   EncodedAudioPacketSource,
 } from "mediabunny";
 import { hasMediaApi } from "@/lib/utils";
+import { microphoneIssue, systemAudioIssue } from "@/lib/audio-issue";
+import { errorMessage } from "@/lib/error-message";
 import {
   startNativeSystemAudioStream,
   stopNativeSystemAudioStream,
@@ -108,6 +110,11 @@ const RECORDING_SCALE = 1 / 1;
 const KEYFRAME_INTERVAL_SECONDS = 1;
 // Size of the pieces the MP4 is written to disk in: one every half second or so.
 const FILE_CHUNK_BYTES = 1024 * 1024;
+// How long a take goes on while the disk refuses its data. What cannot be written waits in
+// memory, so after this the take ends and Retry Save takes over.
+const WRITE_STALL_LIMIT_MS = 60_000;
+// When the sound cannot be encoded although its sources were opened.
+const SOUND_SETUP_FAILED = "Sound could not be set up for recording.";
 // Backpressure: when the WebCodecs encoder has more than this many frames still
 // queued, skip the current composite+encode tick. The limit is computed once per
 // recording session via encodeQueueLimit() and stored in encodeQueueLimitRef so
@@ -125,6 +132,22 @@ const AAC_CODEC = "mp4a.40.2";
 // and posts per-channel Float32Arrays to the main thread for encoding. Registered
 // via Blob URL to avoid bundler/CSP issues (same approach as native-system-audio.ts).
 const ENCODE_WORKLET_NAME = "encode-source";
+
+/**
+ * End the take from inside the recorder. The recording context stops it the way the Stop button
+ * does, so what was recorded is finished and saved; `cause` keeps the reason, which the user is
+ * told with the result. Only the first failure of a take does this.
+ */
+function interruptTake(cause: { current: string | null }, message: string) {
+  if (cause.current !== null) return;
+  cause.current = message;
+  window.dispatchEvent(new Event("recordingInterrupted"));
+}
+
+/** What to say when a take leaves nothing to save: why it ended by itself, if it did. */
+function nothingRecorded(cause: string | null, otherwise: string) {
+  return cause ? `${cause} Nothing was recorded.` : otherwise;
+}
 
 // Returns a centered source crop rect so the source fills the dest without
 // distortion (analogous to CSS object-fit:cover). Returns null when source
@@ -302,6 +325,11 @@ export const RecordingCanvas = forwardRef<
   // Audio recording refs
   const audioEncoderRef = useRef<AudioEncoder | null>(null);
   const captureReadyRef = useRef(false);
+  // Why the take ended by itself, if it did (see interruptTake).
+  const interruptionRef = useRef<string | null>(null);
+  // Why sound that was asked for cannot be recorded, found while a take starts. The start then
+  // ends: without this the take would be missing that sound with no sign of it.
+  const soundFailureRef = useRef<string | null>(null);
   const audioClockStartRef = useRef(0);
   const firstAudioInputUsRef = useRef<number | null>(null);
   const lastVideoTimestampRef = useRef(-1);
@@ -669,7 +697,9 @@ export const RecordingCanvas = forwardRef<
 
       console.log(`[Recording] Video saved: ${savedPath}`);
       window.dispatchEvent(
-        new CustomEvent("recordingSaved", { detail: { path: savedPath } }),
+        new CustomEvent("recordingSaved", {
+          detail: { path: savedPath, interruption: interruptionRef.current },
+        }),
       );
       pendingSaveRef.current = null;
       return savedPath;
@@ -700,15 +730,36 @@ export const RecordingCanvas = forwardRef<
    * and the take waits in memory; after Stop the user decides with Retry Save.
    */
   const untilWritten = useCallback<Attempt>(async (step) => {
+    // Shown while the take cannot be written, and taken away when it can again.
+    const warn = (message: string | null) =>
+      window.dispatchEvent(
+        new CustomEvent("recordingWriteStalled", { detail: message }),
+      );
+    let failingSince: number | null = null;
     for (;;) {
       try {
-        return await step();
+        const result = await step();
+        if (failingSince !== null) warn(null);
+        return result;
       } catch (error) {
         console.error("[Recording] Error writing video:", error);
         if (captureReadyRef.current) {
+          if (failingSince === null) {
+            failingSince = performance.now();
+            warn(
+              `The take cannot be written to disk and stops if that continues for ${WRITE_STALL_LIMIT_MS / 1000} seconds. ${errorMessage(error)}`,
+            );
+          } else if (performance.now() - failingSince >= WRITE_STALL_LIMIT_MS) {
+            interruptTake(
+              interruptionRef,
+              "The take could not be written to disk.",
+            );
+          }
           await new Promise((resolve) => setTimeout(resolve, 1000));
           continue;
         }
+        if (failingSince !== null) warn(null);
+        failingSince = null;
         onFrameErrorRef.current?.(String(error));
         await new Promise((resolve) => {
           window.addEventListener("retryRecordingSave", resolve, { once: true });
@@ -738,6 +789,8 @@ export const RecordingCanvas = forwardRef<
         console.warn(
           "[Audio] Microphone unavailable: navigator.mediaDevices.getUserMedia is missing in this webview.",
         );
+        soundFailureRef.current ??=
+          "The microphone is not available in this window.";
       } else if (wantMic) {
         try {
           // ASMR: disable the browser DSP that destroys quiet textures.
@@ -793,6 +846,7 @@ export const RecordingCanvas = forwardRef<
           }
         } catch (error) {
           console.warn("[Audio] Failed to acquire microphone:", error);
+          soundFailureRef.current ??= microphoneIssue(String(error)).message;
         }
       }
 
@@ -812,6 +866,7 @@ export const RecordingCanvas = forwardRef<
           console.log("[Audio] System audio stream acquired");
         } catch (error) {
           console.warn("[Audio] Failed to acquire system audio:", error);
+          soundFailureRef.current ??= "System audio could not be captured.";
         }
       }
 
@@ -889,9 +944,10 @@ export const RecordingCanvas = forwardRef<
           sampleRate: audioContext.sampleRate,
           channels: AUDIO_NUM_CHANNELS,
           appBundleId: systemAudioAppRef.current,
-        }).catch((err) =>
-          console.warn("[Audio] Native system audio stream failed:", err),
-        );
+        }).catch((err) => {
+          console.warn("[Audio] Native system audio stream failed:", err);
+          soundFailureRef.current ??= systemAudioIssue(String(err)).message;
+        });
         nativeSystemAudioCleanupRef.current = () =>
           stopNativeSystemAudioStream(0);
       }
@@ -1069,6 +1125,7 @@ export const RecordingCanvas = forwardRef<
         }
       } catch (error) {
         console.warn("[Audio] Failed to start audio processing:", error);
+        soundFailureRef.current ??= SOUND_SETUP_FAILED;
       }
     },
     [ensureAudioContext],
@@ -1102,9 +1159,9 @@ export const RecordingCanvas = forwardRef<
         // rate) drives the AAC encoder; that rate then reaches the container via
         // the encoder's decoderConfig metadata, keeping AudioData, encoder, and
         // container coherent. Audio setup is
-        // isolated in its own try: if it fails we record a video-only MP4 rather
-        // than tearing the whole (verified) WebCodecs path down into a WebM
-        // fallback.
+        // isolated in its own try: if it fails the take does not start (see
+        // soundFailureRef), rather than tearing the whole (verified) WebCodecs
+        // path down into a WebM fallback.
         let audioSampleRate = AUDIO_SAMPLE_RATE;
         if (audioMix) {
           try {
@@ -1190,6 +1247,10 @@ export const RecordingCanvas = forwardRef<
               },
               error: (error) => {
                 console.error("[AudioEncoder] Error:", error);
+                interruptTake(
+                  interruptionRef,
+                  "The audio encoder stopped working.",
+                );
               },
             });
 
@@ -1215,11 +1276,9 @@ export const RecordingCanvas = forwardRef<
               audioEncoder.configure(baseAudioConfig);
             }
           } catch (audioError) {
-            // An audio-only failure must not kill the (verified) video path.
-            console.warn(
-              "[WebCodecs] Audio setup failed; recording video-only MP4:",
-              audioError,
-            );
+            // Setup goes on without the encoder; the start then ends on soundFailureRef.
+            console.warn("[WebCodecs] Audio setup failed:", audioError);
+            soundFailureRef.current ??= SOUND_SETUP_FAILED;
             try {
               audioEncoder?.close();
             } catch {
@@ -1275,6 +1334,7 @@ export const RecordingCanvas = forwardRef<
           error: (error) => {
             console.error("[WebCodecs] Encoder error:", error);
             onFrameErrorRef.current?.(String(error));
+            interruptTake(interruptionRef, "The video encoder stopped working.");
           },
         });
 
@@ -1383,7 +1443,10 @@ export const RecordingCanvas = forwardRef<
           window.dispatchEvent(
             new CustomEvent("recordingSaveFailed", {
               detail: {
-                message: "No video frames were captured.",
+                message: nothingRecorded(
+                  interruptionRef.current,
+                  "No video frames were captured.",
+                ),
                 retryable: false,
               },
             }),
@@ -1397,6 +1460,7 @@ export const RecordingCanvas = forwardRef<
       recorder.onerror = (event) => {
         console.error("[MediaRecorder] Recording error:", event);
         onFrameErrorRef.current?.("MediaRecorder error");
+        interruptTake(interruptionRef, "The recorder stopped working.");
       };
 
       mediaRecorderRef.current = recorder;
@@ -1506,12 +1570,16 @@ export const RecordingCanvas = forwardRef<
     }
 
     let cancelled = false;
+    // Once the fallback recorder has run, its onstop handler is what saves the take.
+    let recorderStarted = false;
 
     const startRecording = async () => {
       try {
         console.log(`[RecordingCanvas] Starting recording session`);
         recordingStartTimeRef.current = performance.now();
         captureReadyRef.current = false;
+        interruptionRef.current = null;
+        soundFailureRef.current = null;
         timingRef.current = {};
         frameCountRef.current = 0;
         lastVideoTimestampRef.current = -1;
@@ -1568,11 +1636,13 @@ export const RecordingCanvas = forwardRef<
           fps,
           audioMix,
         );
+        if (soundFailureRef.current) throw new Error(soundFailureRef.current);
         if (!webCodecsReady) {
           initializeMediaRecorder(canvas, width, height, fps, audioMix);
           const recorder = mediaRecorderRef.current;
           if (!recorder) throw new Error("MediaRecorder not initialized");
           recorder.start(1000);
+          recorderStarted = true;
         }
 
         if (cancelled) return;
@@ -1607,6 +1677,7 @@ export const RecordingCanvas = forwardRef<
       } catch (error) {
         console.error("[RecordingCanvas] Failed to start recording:", error);
         onFrameErrorRef.current?.(String(error));
+        interruptTake(interruptionRef, errorMessage(error));
       }
     };
 
@@ -1672,8 +1743,12 @@ export const RecordingCanvas = forwardRef<
             await (async () => {
               try {
                 progress("Finishing video…");
-                await videoEncoder.flush();
-                videoEncoder.close();
+                // An encoder that failed is closed already and cannot flush. What
+                // it produced until then is kept.
+                if (videoEncoder.state === "configured") {
+                  await videoEncoder.flush();
+                  videoEncoder.close();
+                }
 
                 if (audioEncoder && audioEncoder.state === "configured") {
                   progress("Finishing audio…");
@@ -1686,7 +1761,10 @@ export const RecordingCanvas = forwardRef<
                   window.dispatchEvent(
                     new CustomEvent("recordingSaveFailed", {
                       detail: {
-                        message: "No video frames were captured.",
+                        message: nothingRecorded(
+                          interruptionRef.current,
+                          "No video frames were captured.",
+                        ),
                         retryable: false,
                       },
                     }),
@@ -1717,7 +1795,10 @@ export const RecordingCanvas = forwardRef<
                 );
                 window.dispatchEvent(
                   new CustomEvent("recordingSaved", {
-                    detail: { path: savedPath },
+                    detail: {
+                      path: savedPath,
+                      interruption: interruptionRef.current,
+                    },
                   }),
                 );
               } catch (error) {
@@ -1750,17 +1831,21 @@ export const RecordingCanvas = forwardRef<
                 error,
               );
             }
-          } else {
+          } else if (!recorderStarted) {
             window.dispatchEvent(
               new CustomEvent("recordingSaveFailed", {
                 detail: {
-                  message:
+                  message: nothingRecorded(
+                    interruptionRef.current,
                     "Recording stopped before capture was ready. Try again after the source preview appears.",
+                  ),
                   retryable: false,
                 },
               }),
             );
           }
+          // Otherwise the recorder stopped by itself, and its onstop handler
+          // saves the take.
         }
 
         // Release audio resources

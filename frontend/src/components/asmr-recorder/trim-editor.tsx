@@ -17,6 +17,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { cn } from "@/lib/utils";
 import { H264_CODEC } from "@/lib/encoder-tuning";
 import { toast } from "@/hooks/use-toast";
+import { errorMessage } from "@/lib/error-message";
 import {
   type Segment,
   formatTime,
@@ -545,7 +546,7 @@ export function TrimEditor() {
     } catch (error) {
       toast({
         title: "Trim failed",
-        description: String(error),
+        description: errorMessage(error),
         variant: "destructive",
       });
       setIsExporting(false);

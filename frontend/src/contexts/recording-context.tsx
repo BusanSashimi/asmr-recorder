@@ -46,6 +46,9 @@ interface RecordingContextValue {
   audioMonitor: AudioMonitorState;
   // Live system-audio monitor (active when captureSystemAudio is on and NOT recording)
   systemAudioMonitor: AudioMonitorState;
+  // Open the microphone / start the system-audio monitor again after it failed
+  retryMicrophone: () => void;
+  retrySystemAudio: () => void;
   // Per-source AnalyserNodes wired inside the recording graph — non-null only while recording
   recordingAnalysers: { mic: AnalyserNode | null; sys: AnalyserNode | null };
   setRecordingAnalysers: (mic: AnalyserNode | null, sys: AnalyserNode | null) => void;
@@ -88,6 +91,8 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
     }
   });
   const [isExternalRecording, setIsExternalRecording] = useState(false);
+  // Same as isExternalRecording, readable at once from event listeners.
+  const recordingRef = useRef(false);
   const recordingStartTimeRef = useRef<number>(0);
 
   useEffect(() => {
@@ -102,17 +107,23 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
 
   // Live mic monitor — decoupled from the recording pipeline, runs whenever mic
   // is enabled so the level meter is visible while adjusting gain.
+  const [micAttempt, setMicAttempt] = useState(0);
   const audioMonitor = useAudioMonitor(
     captureActive && externalConfig.captureMic,
     externalConfig.micDeviceId,
+    micAttempt,
   );
+  const retryMicrophone = useCallback(() => setMicAttempt((n) => n + 1), []);
 
   // Live system-audio monitor via SCK — gated off while recording so only one
   // SCK stream runs at a time (monitor on index 99, recording on index 0).
+  const [systemAudioAttempt, setSystemAudioAttempt] = useState(0);
   const systemAudioMonitor = useSystemAudioMonitor(
     captureActive && externalConfig.captureSystemAudio && !isExternalRecording && !isSaving,
     externalConfig.systemAudioApp,
+    systemAudioAttempt,
   );
+  const retrySystemAudio = useCallback(() => setSystemAudioAttempt((n) => n + 1), []);
 
   // Per-source analysers wired inside the recording graph — populated by
   // RecordingCanvas via the onAnalysersChanged callback, cleared on stop.
@@ -241,6 +252,14 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
     if (preparingRef.current || isExternalRecording) return;
     if (hasUnsavedTake) throw new Error("Retry saving the previous recording before starting another.");
     if (isSaving) throw new Error("Wait for the previous recording to finish saving.");
+    // A source that is switched on but cannot be captured would be missing from the take without
+    // any sign of it, so the take does not start.
+    if (externalConfig.captureMic && audioMonitor.error) {
+      throw new Error("The microphone is not available, so the take would have no sound from it. See Microphone in the Inspector, or turn it off to record without it.");
+    }
+    if (externalConfig.captureSystemAudio && systemAudioMonitor.error) {
+      throw new Error("System audio is not available, so it would be missing from the take. See System Audio in the Inspector, or turn it off to record without it.");
+    }
     setError(null);
     preparingRef.current = true;
     setIsPreparingCapture(true);
@@ -252,6 +271,8 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
         throw new Error("Add a source to the current layout before recording.");
       }
       recordingStartTimeRef.current = Date.now();
+      recordingRef.current = true;
+      window.dispatchEvent(new Event("recordingStarted"));
       setIsExternalRecording(true);
       setStatus((prev) => ({ ...prev, isRecording: true, durationMs: 0, frameCount: 0 }));
     } catch (err) {
@@ -263,12 +284,13 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
       preparingRef.current = false;
       setIsPreparingCapture(false);
     }
-  }, [isSaving,hasUnsavedTake,isExternalRecording,externalConfig]);
+  }, [isSaving,hasUnsavedTake,isExternalRecording,externalConfig,audioMonitor.error,systemAudioMonitor.error]);
 
   // Stop recording (MediaRecorder will save the file asynchronously via recording-canvas)
   const stopExternalRecording = useCallback(async () => {
     setError(null);
     try {
+      recordingRef.current = false;
       setIsSaving(true);
       setIsExternalRecording(false);
       setStatus((prev) => ({
@@ -371,12 +393,24 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
     window.addEventListener("recordingSaved", handleRecordingSaved);
     const failed = (e:Event) => {setIsSaving(false);setHasUnsavedTake(!!(e as CustomEvent<{retryable:boolean}>).detail?.retryable);};
     const saving = () => setIsSaving(true);
+    // The recorder ended the take by itself (encoder, sound or disk failure). End it here the way
+    // Stop does, so that what was recorded is finished and saved and the window stops showing a
+    // recording that is no longer being made.
+    const interrupted = () => {
+      if (!recordingRef.current) return;
+      recordingRef.current = false;
+      setIsSaving(true);
+      setIsExternalRecording(false);
+      setStatus((prev) => ({ ...prev, isRecording: false }));
+    };
     window.addEventListener("recordingSaving",saving);
     window.addEventListener("recordingSaveFailed", failed);
+    window.addEventListener("recordingInterrupted", interrupted);
     return () => {
       window.removeEventListener("recordingSaved", handleRecordingSaved);
       window.removeEventListener("recordingSaveFailed", failed);
       window.removeEventListener("recordingSaving",saving);
+      window.removeEventListener("recordingInterrupted", interrupted);
     };
   }, []);
 
@@ -419,6 +453,8 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
     stopExternalRecording,
     audioMonitor,
     systemAudioMonitor,
+    retryMicrophone,
+    retrySystemAudio,
     recordingAnalysers,
     setRecordingAnalysers,
   };

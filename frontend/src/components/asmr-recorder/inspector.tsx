@@ -39,6 +39,13 @@ import type {
 } from "@/types/recording";
 import { LAYOUT_LABELS } from "@/lib/layouts";
 import { gainToDb } from "@/lib/gain-to-db";
+import {
+  microphoneIssue,
+  systemAudioIssue,
+  type AudioIssue,
+} from "@/lib/audio-issue";
+import { errorMessage } from "@/lib/error-message";
+import { toast } from "@/hooks/use-toast";
 import { StereoMeter } from "./audio-monitor-graphics";
 import type { Update } from "@/lib/updater";
 
@@ -70,6 +77,45 @@ const layoutOptions = (
   icon: LAYOUT_ICONS[value],
 }));
 
+/** Under an audio row: why the source gives no sound, and the way out. */
+function AudioIssueNote({
+  issue,
+  disabled,
+  onRetry,
+}: {
+  issue: AudioIssue;
+  disabled: boolean;
+  onRetry: () => void;
+}) {
+  const openSettings = () =>
+    invoke(
+      issue.settings === "microphone"
+        ? "open_microphone_settings"
+        : "open_screen_recording_settings",
+    ).catch((error) =>
+      toast({
+        title: "Could not open System Settings",
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
+    );
+  return (
+    <div role="alert" className="pl-6 space-y-1.5">
+      <p className="text-caption text-destructive">{issue.message}</p>
+      <div className="flex flex-wrap gap-1.5">
+        {issue.settings && (
+          <Button size="sm" onClick={() => void openSettings()}>
+            Open System Settings
+          </Button>
+        )}
+        <Button size="sm" disabled={disabled} onClick={onRetry}>
+          Try Again
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export function Inspector({ pendingUpdate, onCheckUpdate }: InspectorProps) {
   const {
     status,
@@ -78,6 +124,8 @@ export function Inspector({ pendingUpdate, onCheckUpdate }: InspectorProps) {
     browserDevices,
     audioMonitor,
     systemAudioMonitor,
+    retryMicrophone,
+    retrySystemAudio,
     externalConfig,
     updateExternalConfig,
     isExternalRecording,
@@ -189,6 +237,14 @@ export function Inspector({ pendingUpdate, onCheckUpdate }: InspectorProps) {
               />
             </div>
           </div>
+
+          {externalConfig.captureMic && audioMonitor.error && (
+            <AudioIssueNote
+              issue={microphoneIssue(audioMonitor.error)}
+              disabled={isLocked}
+              onRetry={retryMicrophone}
+            />
+          )}
 
           {externalConfig.captureMic && (
             <div className="pl-6 space-y-2">
@@ -327,6 +383,14 @@ export function Inspector({ pendingUpdate, onCheckUpdate }: InspectorProps) {
             <p className="text-caption text-tertiary-foreground pl-6">
               Not available
             </p>
+          )}
+
+          {externalConfig.captureSystemAudio && systemAudioMonitor.error && (
+            <AudioIssueNote
+              issue={systemAudioIssue(systemAudioMonitor.error)}
+              disabled={isLocked}
+              onRetry={retrySystemAudio}
+            />
           )}
 
           {externalConfig.captureSystemAudio && (

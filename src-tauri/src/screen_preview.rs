@@ -155,10 +155,22 @@ fn capture(_: u32, _: DisplayGeometry, _: u32, _: u32) -> Result<Vec<u8>, Previe
 /// Fixed destination; the frontend cannot pass an arbitrary command or URL.
 #[tauri::command]
 pub async fn open_screen_recording_settings() -> Result<(), String> {
+    open_privacy_settings("Privacy_ScreenCapture")
+}
+
+/// Fixed destination, like `open_screen_recording_settings`.
+#[tauri::command]
+pub async fn open_microphone_settings() -> Result<(), String> {
+    open_privacy_settings("Privacy_Microphone")
+}
+
+fn open_privacy_settings(pane: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let status = std::process::Command::new("/usr/bin/open")
-            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+            .arg(format!(
+                "x-apple.systempreferences:com.apple.preference.security?{pane}"
+            ))
             .status()
             .map_err(|e| e.to_string())?;
         if status.success() {
@@ -168,7 +180,10 @@ pub async fn open_screen_recording_settings() -> Result<(), String> {
         }
     }
     #[cfg(not(target_os = "macos"))]
-    Err("This settings pane is only available on macOS.".into())
+    {
+        let _ = pane;
+        Err("This settings pane is only available on macOS.".into())
+    }
 }
 
 #[cfg(test)]

@@ -39,7 +39,8 @@ const IDLE: AudioMonitorState = {
   analyserMix: null,
 };
 
-export function useAudioMonitor(enabled: boolean, deviceId?: string): AudioMonitorState {
+/** Change `attempt` to open the microphone again after a failure. */
+export function useAudioMonitor(enabled: boolean, deviceId?: string, attempt = 0): AudioMonitorState {
   const [state, setState] = useState<AudioMonitorState>(IDLE);
 
   useEffect(() => {
@@ -141,7 +142,7 @@ export function useAudioMonitor(enabled: boolean, deviceId?: string): AudioMonit
       setState(IDLE);
       teardown();
     };
-  }, [enabled, deviceId]);
+  }, [enabled, deviceId, attempt]);
 
   return state;
 }
