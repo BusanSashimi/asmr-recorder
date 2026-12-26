@@ -223,6 +223,11 @@ function preset(api: DockviewApi, name: string) {
       position: { referencePanel: "timeline", direction: "within" },
       inactive: true,
     });
+  // A column added later takes its width from the columns already there, which leaves the right
+  // one at dockview's minimum. Set both widths once every panel is in place.
+  api.getPanel(right)?.group.api.setSize({ width: 264 });
+  if (window.innerWidth >= 1050)
+    api.getPanel(left)?.group.api.setSize({ width: 240 });
   api.getPanel("program")?.api.setActive();
 }
 

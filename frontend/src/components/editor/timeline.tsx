@@ -25,6 +25,10 @@ import {
 } from "@/lib/editor-time";
 import type { Clip, Track, Params } from "@/types/editor";
 import { timelineScrubTime } from "@/lib/timeline-scrub";
+import { followScroll } from "@/lib/timeline-follow";
+
+// Width of the track-name column that stays in place over the scrolling tracks.
+const TRACK_LABEL_WIDTH = 112;
 
 export function EditorTimeline({
   time,
@@ -60,6 +64,30 @@ export function EditorTimeline({
       clearScrub();
     };
   }, [snapshot?.path, snapshot?.state.active_sequence]);
+  // During playback, page the tracks along when the playhead leaves the visible part.
+  const trackScroll = useRef<HTMLDivElement>(null);
+  const followedX = useRef<number | null>(null);
+  useEffect(() => {
+    const el = trackScroll.current;
+    // Not following while paused, or while there is no track area to scroll (the panel is
+    // hidden behind another tab): when it shows again the playhead is brought into view as at
+    // the start of playback.
+    if (!playing || !el || el.clientWidth <= TRACK_LABEL_WIDTH) {
+      followedX.current = null;
+      return;
+    }
+    const x = seconds(time) * zoom;
+    const left = scrub.current
+      ? null
+      : followScroll(
+          followedX.current,
+          x,
+          el.scrollLeft,
+          el.clientWidth - TRACK_LABEL_WIDTH,
+        );
+    followedX.current = x;
+    if (left !== null) el.scrollLeft = left;
+  }, [playing, time, zoom]);
   const seq = snapshot?.sequence;
   const tracks = seq
     ? [...seq.video_tracks].reverse().concat(seq.audio_tracks)
@@ -182,6 +210,7 @@ export function EditorTimeline({
         />
       </div>
       <div
+        ref={trackScroll}
         className="editor-track-scroll"
         onScroll={(e) =>
           setScroll({

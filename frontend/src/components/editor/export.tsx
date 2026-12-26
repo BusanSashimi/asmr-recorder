@@ -153,10 +153,18 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
 interface QueueItem {
   id: string;
   path: string;
-  status: string;
+  status: "ready" | "encoding" | "done" | "failed" | "cancelled";
   error: string | null;
   progress?: number;
+  etaSeconds?: number | null;
 }
+const QUEUE_STATUS: Record<QueueItem["status"], string> = {
+  ready: "Waiting",
+  encoding: "Exporting",
+  done: "Finished",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
 export function JobsPanel() {
   const { snapshot, execute, query } = useEditor();
   const visible = usePanelVisible();
@@ -214,42 +222,73 @@ export function JobsPanel() {
           <h3 className="editor-section-title truncate" title={q.path}>
             {q.path.split(/[\\/]/).pop()}
           </h3>
-          <p className="text-caption">{q.status}</p>
+          {q.status === "encoding" && (
+            <progress
+              className="w-full accent-accent"
+              max={1}
+              value={Number(q.progress ?? 0)}
+              aria-label={`Export progress of ${q.path.split(/[\\/]/).pop()}`}
+            />
+          )}
+          <p className="text-caption">
+            {QUEUE_STATUS[q.status] ?? q.status}
+            {q.status === "encoding"
+              ? ` · ${Math.round(Number(q.progress ?? 0) * 100)}%${
+                  q.etaSeconds != null
+                    ? ` · ${Math.ceil(Number(q.etaSeconds))}s remaining`
+                    : ""
+                }`
+              : ""}
+          </p>
           {q.error && (
             <p role="alert" className="editor-error">
               {q.error}
             </p>
           )}
+          {/* Only what the engine accepts in this state: it cancels waiting and running exports,
+              repeats ended ones, and removes anything that is not running. */}
           <div className="flex flex-wrap gap-1 mt-2">
-            <Button
-              size="sm"
-              onClick={() => run("export.queue.cancel", { id: integer(q.id) })}
-            >
-              Cancel
-            </Button>
-            <Button
-              size="sm"
-              onClick={() =>
-                run("export.queue.retry", { id: integer(q.id), start: true })
-              }
-            >
-              Retry
-            </Button>
-            <Button
-              size="sm"
-              disabled={i === 0}
-              onClick={() =>
-                run("export.queue.move", { id: integer(q.id), by: -1 })
-              }
-            >
-              Move Up
-            </Button>
-            <Button
-              size="sm"
-              onClick={() => run("export.queue.remove", { id: integer(q.id) })}
-            >
-              Remove
-            </Button>
+            {(q.status === "ready" || q.status === "encoding") && (
+              <Button
+                size="sm"
+                onClick={() =>
+                  run("export.queue.cancel", { id: integer(q.id) })
+                }
+              >
+                Cancel
+              </Button>
+            )}
+            {q.status !== "ready" && q.status !== "encoding" && (
+              <Button
+                size="sm"
+                onClick={() =>
+                  run("export.queue.retry", { id: integer(q.id), start: true })
+                }
+              >
+                {q.status === "done" ? "Export Again" : "Retry"}
+              </Button>
+            )}
+            {q.status === "ready" && (
+              <Button
+                size="sm"
+                disabled={i === 0}
+                onClick={() =>
+                  run("export.queue.move", { id: integer(q.id), by: -1 })
+                }
+              >
+                Move Up
+              </Button>
+            )}
+            {q.status !== "encoding" && (
+              <Button
+                size="sm"
+                onClick={() =>
+                  run("export.queue.remove", { id: integer(q.id) })
+                }
+              >
+                Remove
+              </Button>
+            )}
           </div>
         </section>
       ))}
