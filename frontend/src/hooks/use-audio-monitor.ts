@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { openMicrophone } from "@/lib/microphone";
+import { createMicrophoneSource, openMicrophone } from "@/lib/microphone";
 import { hasMediaApi } from "@/lib/utils";
 
 /**
@@ -84,12 +84,8 @@ export function useAudioMonitor(enabled: boolean, deviceId?: string): AudioMonit
             `[AudioMonitor] AudioContext rate clamped to ${ctx.sampleRate}Hz (requested ${MONITOR_SAMPLE_RATE}).`,
           );
         }
-        const source = ctx.createMediaStreamSource(stream);
-
-        // WebKit doesn't reliably honor channelCount:2 and most built-in mics
-        // are mono, so read back what we actually got (mirrors recording-canvas).
-        const settings = stream.getAudioTracks()[0]?.getSettings();
-        const channelCount = settings?.channelCount;
+        const source = await createMicrophoneSource(ctx, stream);
+        if (cancelled) return teardown();
 
         const analyserL = ctx.createAnalyser();
         const analyserR = ctx.createAnalyser();
@@ -97,23 +93,10 @@ export function useAudioMonitor(enabled: boolean, deviceId?: string): AudioMonit
           a.fftSize = 1024;
           a.smoothingTimeConstant = 0;
         }
-
-        if (channelCount === 2) {
-          // True stereo: split L/R into separate meters.
-          const splitter = ctx.createChannelSplitter(2);
-          source.connect(splitter);
-          splitter.connect(analyserL, 0);
-          splitter.connect(analyserR, 1);
-        } else {
-          // Mono (or unreported): a mono source through a ChannelSplitter leaves
-          // the right output silent, which would show a dead R meter and falsely
-          // imply a missing channel. Mirror the real signal to both meters.
-          source.connect(analyserL);
-          source.connect(analyserR);
-          console.warn(
-            `[AudioMonitor] Stereo not confirmed (channelCount=${channelCount}); mirroring mono level to both meters.`,
-          );
-        }
+        const splitter = ctx.createChannelSplitter(2);
+        source.connect(splitter);
+        splitter.connect(analyserL, 0);
+        splitter.connect(analyserR, 1);
 
         // Down-mixed analyser for the spectrum. Smoothing steadies the bars;
         // the dB window is tuned for quiet ASMR so bars aren't all near-zero.

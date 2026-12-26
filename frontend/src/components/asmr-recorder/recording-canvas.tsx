@@ -1,6 +1,6 @@
 import { startFrameTicks } from "@/lib/frame-ticker";
-import { openMicrophone } from "@/lib/microphone";
-import { recordingTimestampUs } from "@/lib/recording-clock";
+import { createMicrophoneSource, openMicrophone } from "@/lib/microphone";
+import { audioPacketSeconds, recordingTimestampUs } from "@/lib/recording-clock";
 import { recordingFileStream, type Attempt } from "@/lib/recording-file";
 import { ENCODE_WORKLET_CODE } from "@/lib/encode-worklet";
 import {
@@ -29,7 +29,7 @@ import type {
 } from "@/types/recording";
 import { VIDEO_QUALITY_BITRATES } from "@/types/recording";
 import { computeSlots } from "@/lib/layouts";
-import { encodeQueueLimit } from "@/lib/encoder-tuning";
+import { encodeQueueLimit, H264_CODEC } from "@/lib/encoder-tuning";
 
 interface SectionSource {
   type: "video" | "canvas" | null;
@@ -85,7 +85,7 @@ interface RecordingCanvasProps {
   pipSize: number;
   /** Video quality preset — controls encoder bitrate */
   videoQuality: VideoQuality;
-  /** Called after acquireAudioTrack with the per-source AnalyserNodes (null on stop) */
+  /** Called after acquireAudioMix with the per-source AnalyserNodes (null on stop) */
   onAnalysersChanged?: (
     mic: AnalyserNode | null,
     sys: AnalyserNode | null,
@@ -102,8 +102,6 @@ export interface RecordingCanvasRef {
 // Scale factor for recording canvas
 const RECORDING_SCALE = 1 / 1;
 
-// WebCodecs H.264 Baseline profile
-const H264_CODEC = "avc1.42001f";
 // Keyframe every second. Seeking decodes from the previous keyframe, so this
 // roughly halves random-seek time in the editor compared with 3s, and lossless
 // trim cuts land within 1s of the drag point.
@@ -123,7 +121,7 @@ const AUDIO_NUM_CHANNELS = 2;
 const AUDIO_BITRATE = 256_000;
 const AAC_CODEC = "mp4a.40.2";
 
-// Inline AudioWorklet input-recorder processor. Consumes the MediaStream source
+// Inline AudioWorklet input-recorder processor. Consumes the audio mix
 // and posts per-channel Float32Arrays to the main thread for encoding. Registered
 // via Blob URL to avoid bundler/CSP issues (same approach as native-system-audio.ts).
 const ENCODE_WORKLET_NAME = "encode-source";
@@ -305,6 +303,7 @@ export const RecordingCanvas = forwardRef<
   const audioEncoderRef = useRef<AudioEncoder | null>(null);
   const captureReadyRef = useRef(false);
   const audioClockStartRef = useRef(0);
+  const firstAudioInputUsRef = useRef<number | null>(null);
   const lastVideoTimestampRef = useRef(-1);
   const timingRef = useRef<Record<string, number | string>>({});
   const audioStreamRef = useRef<MediaStream | null>(null);
@@ -725,14 +724,14 @@ export const RecordingCanvas = forwardRef<
   }, []);
 
   /**
-   * Acquire a single mixed audio track from mic and/or system audio sources.
+   * Mix mic and/or system audio into one stereo node of the recording context.
    * Returns null if no audio could be acquired.
    */
-  const acquireAudioTrack = useCallback(
+  const acquireAudioMix = useCallback(
     async (
       wantMic: boolean,
       wantSystemAudio: boolean,
-    ): Promise<MediaStreamTrack | null> => {
+    ): Promise<AudioNode | null> => {
       const audioStreams: MediaStream[] = [];
 
       if (wantMic && !hasMediaApi("getUserMedia")) {
@@ -822,7 +821,12 @@ export const RecordingCanvas = forwardRef<
       // of how many streams are active.
       const audioContext = new AudioContext({ sampleRate: AUDIO_SAMPLE_RATE });
       audioContextRef.current = audioContext;
-      const destination = audioContext.createMediaStreamDestination();
+      // The encoder reads this node directly. Going through a MediaStream delays
+      // the sound by another 50ms (measured in WebKit 625).
+      const mix = new GainNode(audioContext, {
+        channelCount: AUDIO_NUM_CHANNELS,
+        channelCountMode: "explicit",
+      });
 
       // Mic stream is always first in audioStreams (added above before sysStream).
       const micStream = wantMic ? (audioStreams[0] ?? null) : null;
@@ -832,7 +836,7 @@ export const RecordingCanvas = forwardRef<
           : null;
 
       if (micStream) {
-        const source = audioContext.createMediaStreamSource(micStream);
+        const source = await createMicrophoneSource(audioContext, micStream);
         // High-pass filter: cuts rumble and handling noise below ~80 Hz.
         // Toggled live by switching type to "allpass" (transparent bypass).
         const hpf = audioContext.createBiquadFilter();
@@ -843,7 +847,7 @@ export const RecordingCanvas = forwardRef<
         gainNode.gain.value = micMutedRef.current ? 0 : micGainRef.current;
         source.connect(hpf);
         hpf.connect(gainNode);
-        gainNode.connect(destination);
+        gainNode.connect(mix);
         micGainNodeRef.current = gainNode;
         // Leaf analyser for record-time metering (passive, no effect on the mix).
         const micAnalyser = audioContext.createAnalyser();
@@ -860,7 +864,7 @@ export const RecordingCanvas = forwardRef<
           ? 0
           : systemAudioGainRef.current;
         source.connect(gainNode);
-        gainNode.connect(destination);
+        gainNode.connect(mix);
         systemAudioGainNodeRef.current = gainNode;
         const sysAnalyser = audioContext.createAnalyser();
         sysAnalyser.fftSize = 1024;
@@ -874,7 +878,7 @@ export const RecordingCanvas = forwardRef<
         gainNode.gain.value = systemAudioMutedRef.current
           ? 0
           : systemAudioGainRef.current;
-        gainNode.connect(destination);
+        gainNode.connect(mix);
         systemAudioGainNodeRef.current = gainNode;
         const sysAnalyser = audioContext.createAnalyser();
         sysAnalyser.fftSize = 1024;
@@ -892,19 +896,18 @@ export const RecordingCanvas = forwardRef<
           stopNativeSystemAudioStream(0);
       }
 
-      audioStreamRef.current = new MediaStream([
-        ...audioStreams.flatMap((s) => s.getAudioTracks()),
-        ...destination.stream.getAudioTracks(),
-      ]);
+      audioStreamRef.current = new MediaStream(
+        audioStreams.flatMap((s) => s.getAudioTracks()),
+      );
 
-      return destination.stream.getAudioTracks()[0] || null;
+      return mix;
     },
     [],
   );
 
   /**
    * Get the recording AudioContext, creating it at the preferred sample rate if
-   * one isn't already live (acquireAudioTrack creates one for multi-stream
+   * one isn't already live (acquireAudioMix creates one for multi-stream
    * mixing). WebKit may clamp the requested rate to the hardware rate, so
    * callers must read the returned context's actual `sampleRate` and configure
    * the encoder + muxer to match — that one rate keeps the AudioData, AAC
@@ -921,12 +924,12 @@ export const RecordingCanvas = forwardRef<
   }, []);
 
   /**
-   * Capture raw audio samples from a MediaStreamTrack and feed AudioData frames
+   * Capture raw audio samples from the mix and feed AudioData frames
    * into the AudioEncoder. Prefers an AudioWorkletNode (dedicated audio-render
    * thread) and falls back to ScriptProcessorNode for WKWebView compatibility.
    */
   const startAudioProcessing = useCallback(
-    async (audioTrack: MediaStreamTrack, audioEncoder: AudioEncoder) => {
+    async (source: AudioNode, audioEncoder: AudioEncoder) => {
       try {
         // Force stereo: encoder/muxer config uses AUDIO_NUM_CHANNELS.
         const channelCount = AUDIO_NUM_CHANNELS;
@@ -935,10 +938,6 @@ export const RecordingCanvas = forwardRef<
         // sample rate drives both encoder and muxer — recreating it could clamp
         // to a different rate and desync the AudioData (pitch-skew).
         const audioCtx = ensureAudioContext();
-
-        const source = audioCtx.createMediaStreamSource(
-          new MediaStream([audioTrack]),
-        );
 
         // Shared encoder-feeding helper. `channels` is one Float32Array per
         // channel (already copied — safe to read without aliasing concerns).
@@ -976,6 +975,7 @@ export const RecordingCanvas = forwardRef<
               timestamp: timestampUs,
               data: planarData,
             });
+            firstAudioInputUsRef.current ??= timestampUs;
             audioEncoder.encode(audioData);
             audioData.close();
           } catch (error) {
@@ -1083,7 +1083,7 @@ export const RecordingCanvas = forwardRef<
       width: number,
       height: number,
       fps: number,
-      audioTrack?: MediaStreamTrack | null,
+      audioMix?: AudioNode | null,
     ): Promise<boolean> => {
       if (typeof VideoEncoder === "undefined") return false;
 
@@ -1106,7 +1106,7 @@ export const RecordingCanvas = forwardRef<
         // than tearing the whole (verified) WebCodecs path down into a WebM
         // fallback.
         let audioSampleRate = AUDIO_SAMPLE_RATE;
-        if (audioTrack) {
+        if (audioMix) {
           try {
             audioSampleRate = ensureAudioContext().sampleRate;
             if (audioSampleRate !== AUDIO_SAMPLE_RATE) {
@@ -1115,11 +1115,19 @@ export const RecordingCanvas = forwardRef<
               );
             }
 
+            let firstPacketUs: number | null = null;
             audioEncoder = new AudioEncoder({
               // Fires during encoding, after `muxer` below has been assigned.
               output: (chunk, metadata) => {
+                firstPacketUs ??= chunk.timestamp;
+                const timestamp = audioPacketSeconds(
+                  chunk.timestamp,
+                  firstPacketUs,
+                  firstAudioInputUsRef.current ?? 0,
+                  audioSampleRate,
+                );
                 timingRef.current.audioOutputEnd =
-                  (chunk.timestamp + (chunk.duration ?? 0)) / 1_000_000;
+                  timestamp + (chunk.duration ?? 0) / 1_000_000;
                 timingRef.current.audioPackets =
                   Number(timingRef.current.audioPackets ?? 0) + 1;
                 try {
@@ -1140,7 +1148,9 @@ export const RecordingCanvas = forwardRef<
                         }
                       : metadata;
                   if (holder.audioSource) {
-                    const pkt = mb.EncodedPacket.fromEncodedChunk(chunk);
+                    const pkt = mb.EncodedPacket.fromEncodedChunk(chunk).clone({
+                      timestamp,
+                    });
                     const meta = holder.firstAudio ? fixedMeta : undefined;
                     holder.firstAudio = false;
                     holder.audioTail = holder.audioTail.then(() =>
@@ -1278,9 +1288,9 @@ export const RecordingCanvas = forwardRef<
           latencyMode: "realtime",
         });
 
-        if (audioEncoder && audioTrack) {
+        if (audioEncoder && audioMix) {
           audioEncoderRef.current = audioEncoder;
-          await startAudioProcessing(audioTrack, audioEncoder);
+          await startAudioProcessing(audioMix, audioEncoder);
           console.log(
             `[WebCodecs] Audio encoder initialized: ${AUDIO_NUM_CHANNELS}ch @ ${audioSampleRate}Hz`,
           );
@@ -1327,10 +1337,16 @@ export const RecordingCanvas = forwardRef<
       width: number,
       height: number,
       fps: number,
-      audioTrack: MediaStreamTrack | null,
+      audioMix: AudioNode | null,
     ) => {
       const stream = canvas.captureStream(fps);
-      if (audioTrack) stream.addTrack(audioTrack);
+      if (audioMix) {
+        const destination = new MediaStreamAudioDestinationNode(
+          audioMix.context as AudioContext,
+        );
+        audioMix.connect(destination);
+        stream.addTrack(destination.stream.getAudioTracks()[0]);
+      }
       recordedChunksRef.current = [];
 
       let mimeType = "video/webm;codecs=vp9";
@@ -1499,6 +1515,7 @@ export const RecordingCanvas = forwardRef<
         timingRef.current = {};
         frameCountRef.current = 0;
         lastVideoTimestampRef.current = -1;
+        firstAudioInputUsRef.current = null;
         droppedFrameCountRef.current = 0;
         lastFrameTimeRef.current = performance.now();
         audioBytesAccRef.current = 0;
@@ -1512,8 +1529,8 @@ export const RecordingCanvas = forwardRef<
         const fps = frameRateRef.current;
         encodeQueueLimitRef.current = encodeQueueLimit(width, height, fps);
 
-        // Acquire audio track if mic or system audio is enabled
-        const audioTrack = await acquireAudioTrack(
+        // Acquire audio if mic or system audio is enabled
+        const audioMix = await acquireAudioMix(
           captureMicRef.current,
           captureSystemAudioRef.current,
         );
@@ -1526,10 +1543,9 @@ export const RecordingCanvas = forwardRef<
 
         if (cancelled) {
           // A stop that races this async audio-acquire window must release every
-          // resource acquireAudioTrack created, or the native ScreenCaptureKit
+          // resource acquireAudioMix created, or the native ScreenCaptureKit
           // session (and the AudioContext) leak until app exit. Mirror the normal
           // recording-stop cleanup below.
-          if (audioTrack) audioTrack.stop();
           if (nativeSystemAudioCleanupRef.current) {
             nativeSystemAudioCleanupRef.current();
             nativeSystemAudioCleanupRef.current = null;
@@ -1550,10 +1566,10 @@ export const RecordingCanvas = forwardRef<
           width,
           height,
           fps,
-          audioTrack,
+          audioMix,
         );
         if (!webCodecsReady) {
-          initializeMediaRecorder(canvas, width, height, fps, audioTrack);
+          initializeMediaRecorder(canvas, width, height, fps, audioMix);
           const recorder = mediaRecorderRef.current;
           if (!recorder) throw new Error("MediaRecorder not initialized");
           recorder.start(1000);
@@ -1568,7 +1584,7 @@ export const RecordingCanvas = forwardRef<
           ? "WebCodecs/MP4"
           : "MediaRecorder/WebM";
         console.log(
-          `[RecordingCanvas] Recording started (${method}): ${width}x${height} @ ${fps}fps${audioTrack ? " + audio" : ""}`,
+          `[RecordingCanvas] Recording started (${method}): ${width}x${height} @ ${fps}fps${audioMix ? " + audio" : ""}`,
         );
 
         // Composite frames at the target frame rate, also while the window is
@@ -1768,7 +1784,7 @@ export const RecordingCanvas = forwardRef<
     };
   }, [
     isRecording,
-    acquireAudioTrack,
+    acquireAudioMix,
     initializeWebCodecs,
     initializeMediaRecorder,
     updateFrame,

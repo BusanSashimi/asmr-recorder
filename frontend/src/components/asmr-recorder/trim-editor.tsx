@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import { H264_CODEC } from "@/lib/encoder-tuning";
 import { toast } from "@/hooks/use-toast";
 import {
   type Segment,
@@ -22,8 +23,13 @@ import {
   splitSegment,
   keptDuration,
   rebaseTimestamp,
-  keepAudioPacket,
+  findAudioStart,
 } from "./trim-segments";
+
+const toBytes = (data: AllowSharedBufferSource) =>
+  ArrayBuffer.isView(data)
+    ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+    : new Uint8Array(data);
 
 /**
  * Re-encode frames [inSec, gopEnd) from a video track into a short segment and
@@ -31,22 +37,33 @@ import {
  *
  * This lets a frame-accurate cut start at an exact frame rather than the
  * preceding keyframe. Packets are returned with timestamps in original clip-seconds.
+ *
+ * An MP4 track holds one set of decoder parameters, so the new packets must have
+ * those of the clip. Encoding the way recordings are encoded gives the same ones;
+ * returns null when they differ, e.g. for a clip from another program.
  */
 async function reencodeLeadingGop(
   mb: typeof import("mediabunny"),
   videoTrack: InputVideoTrack,
   inSec: number,
   gopEnd: number,
-): Promise<EncodedPacket[]> {
-  const bitrate = (await videoTrack.getAverageBitrate()) ?? 5_000_000;
+): Promise<EncodedPacket[] | null> {
+  // Too low a bitrate makes the encoder drop frames.
+  const bitrate = Math.max((await videoTrack.getAverageBitrate()) ?? 0, 5_000_000);
 
   const packets: EncodedPacket[] = [];
+  let parameters: AllowSharedBufferSource | undefined;
   const sampleSource = new mb.VideoSampleSource({
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     codec: videoTrack.codec as any,
+    fullCodecString: H264_CODEC,
+    latencyMode: "realtime",
     bitrate,
     keyFrameInterval: Math.max(gopEnd - inSec + 1, 9999),
-    onEncodedPacket: (p: EncodedPacket) => { packets.push(p); },
+    onEncodedPacket: (p, meta) => {
+      packets.push(p);
+      parameters ??= meta?.decoderConfig?.description;
+    },
   });
 
   const miniOutput = new mb.Output({
@@ -57,14 +74,31 @@ async function reencodeLeadingGop(
   await miniOutput.start();
 
   const sampleSink = new mb.VideoSampleSink(videoTrack);
+  // Recordings are encoded from a canvas. Decoded frames directly would give
+  // other color parameters.
+  const canvas = new OffscreenCanvas(
+    await videoTrack.getCodedWidth(),
+    await videoTrack.getCodedHeight(),
+  );
+  const context = canvas.getContext("2d")!;
   for await (const sample of sampleSink.samples(inSec, gopEnd)) {
-    await sampleSource.add(sample);
+    sample.draw(context, 0, 0);
+    const { timestamp, duration } = sample;
     sample.close();
+    const frame = new mb.VideoSample(canvas, { timestamp, duration });
+    await sampleSource.add(frame);
+    frame.close();
   }
 
   await miniOutput.finalize();
-  return packets;
+  const wanted = (await videoTrack.getDecoderConfig())?.description;
+  return wanted && parameters && String(toBytes(wanted)) === String(toBytes(parameters))
+    ? packets
+    : null;
 }
+
+/** Packets of earlier sound copied in front of the first segment. */
+const AUDIO_LEAD_IN = 2;
 
 /**
  * Losslessly copy N keep-segments from `input` into a single continuous MP4,
@@ -107,58 +141,76 @@ async function trimToBuffer(
     : null;
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const canFrameAccurate = frameAccurate && await mb.canEncodeVideo(videoTrack.codec as any);
-  if (frameAccurate && !canFrameAccurate) {
+  let canFrameAccurate = frameAccurate && await mb.canEncodeVideo(videoTrack.codec as any);
+  const frameAccurateUnavailable = () =>
     toast({
       title: "Frame-accurate unavailable",
-      description: "H.264 encoder not found — using lossless keyframe-snapped cuts.",
+      description: "This clip can't be re-encoded here — using lossless keyframe-snapped cuts.",
     });
-  }
+  if (frameAccurate && !canFrameAccurate) frameAccurateUnavailable();
 
   let firstVideo = true;
   let firstAudio = true;
   let timelineOffset = 0; // output timestamp where the next segment begins
+  let lastAudio = -Infinity; // output timestamp of the last audio packet
 
   for (const seg of segments) {
     if (seg.out - seg.in < 0.05) continue;
 
     const videoSink = new mb.EncodedPacketSink(videoTrack);
-    const startKey = await videoSink.getKeyPacket(seg.in, { verifyKeyPackets: true });
+    // The first picture of a take can come a few ms after 0, where a cut may start.
+    const startKey =
+      (await videoSink.getKeyPacket(seg.in, { verifyKeyPackets: true })) ??
+      (await videoSink.getFirstPacket());
     if (!startKey) continue;
 
-    const audioSink = audioTrack ? new mb.EncodedPacketSink(audioTrack) : null;
-    let audioStart: EncodedPacket | null = null;
-    if (audioSink) {
-      audioStart = await audioSink.getPacket(startKey.timestamp);
+    // Frame-accurate: re-encode the partial GOP [seg.in, gopEnd), then
+    // packet-copy [gopEnd, seg.out].
+    let gopEndKey: EncodedPacket | null = null;
+    let reencoded: EncodedPacket[] | null = null;
+    if (canFrameAccurate && startKey.timestamp < seg.in - 0.001) {
+      gopEndKey = await videoSink.getNextKeyPacket(startKey);
+      const gopEnd = Math.min(gopEndKey?.timestamp ?? seg.out, seg.out);
+      reencoded = await reencodeLeadingGop(mb, videoTrack, seg.in, gopEnd);
+      if (!reencoded) {
+        canFrameAccurate = false;
+        frameAccurateUnavailable();
+      }
     }
-
-    // origin: earliest clip timestamp emitted for this segment.
-    // Audio can start slightly before the video keyframe; use the minimum so
-    // neither stream gets a negative rebased timestamp.
-    const origin = Math.min(
-      startKey.timestamp,
-      audioStart?.timestamp ?? startKey.timestamp,
-    );
-
-    // segOffset is fixed for this segment so audio and video use the same base.
-    const segOffset = timelineOffset;
-    let lastVideoEnd = segOffset;
 
     // A frame-accurate segment re-anchors video to seg.in (dropping the partial
     // GOP's pre-roll); audio must use the SAME anchor or it leads the picture by up
     // to one keyframe interval (~3s). The lossless branch anchors both to `origin`.
-    const frameAccurateSeg =
-      canFrameAccurate && startKey.timestamp < seg.in - 0.001;
+    const frameAccurateSeg = reencoded !== null;
+    const cut = frameAccurateSeg ? seg.in : startKey.timestamp;
+
+    // The decoder needs a packet before the cut to start cleanly. In front of the
+    // first segment such packets get negative times, which the muxer hides from
+    // playback. Without them QuickTime skips the first 44 ms of sound instead.
+    const firstSegment = timelineOffset === 0;
+    const audioStart = audioTrack
+      ? await findAudioStart(
+          new mb.EncodedPacketSink(audioTrack),
+          cut,
+          firstSegment ? AUDIO_LEAD_IN : 0,
+        )
+      : null;
+
+    // origin: earliest clip timestamp shown for this segment. Audio can start
+    // slightly before the video keyframe; between segments use the minimum so
+    // audio does not go back into the previous segment.
+    const origin = firstSegment
+      ? startKey.timestamp
+      : Math.min(startKey.timestamp, audioStart?.timestamp ?? startKey.timestamp);
+
+    // segOffset is fixed for this segment so audio and video use the same base.
+    const segOffset = timelineOffset;
+    let lastVideoEnd = segOffset;
     const audioAnchor = frameAccurateSeg ? seg.in : origin;
 
-    if (frameAccurateSeg) {
-      // Frame-accurate: re-encode the partial GOP [seg.in, gopEnd), then
-      // packet-copy [gopEnd, seg.out]. Both halves use seg.in as the reference
-      // so they join seamlessly at segOffset + (gopEnd - seg.in).
-      const gopEndKey = await videoSink.getNextKeyPacket(startKey);
-      const gopEnd = gopEndKey ? gopEndKey.timestamp : seg.out;
-
-      const reencoded = await reencodeLeadingGop(mb, videoTrack, seg.in, gopEnd);
+    if (reencoded) {
+      // Both halves use seg.in as the reference so they join seamlessly at
+      // segOffset + (gopEnd - seg.in).
       for (const rp of reencoded) {
         const ts = rebaseTimestamp(rp.timestamp, seg.in, segOffset);
         await videoSource.add(
@@ -198,23 +250,19 @@ async function trimToBuffer(
     timelineOffset = lastVideoEnd; // next segment starts immediately after this one
 
     // Audio: lossless packet-copy, anchored to match THIS segment's video base.
-    // In the frame-accurate branch, drop packets that end before seg.in so audio
-    // doesn't lead the re-anchored video. AAC packets can't be sub-trimmed, so the
-    // packet straddling seg.in is kept — audio aligns to within ~one packet (~21ms).
-    if (audioSink && audioSource && audioStart && audioMeta) {
-      for await (const p of audioSink.packets(audioStart)) {
+    if (audioTrack && audioSource && audioStart && audioMeta) {
+      for await (const p of new mb.EncodedPacketSink(audioTrack).packets(audioStart)) {
         if (p.timestamp > seg.out) break;
-        if (
-          frameAccurateSeg &&
-          !keepAudioPacket(p.timestamp, p.duration ?? 0, seg.in)
-        ) {
-          continue;
-        }
+        const ts = rebaseTimestamp(p.timestamp, audioAnchor, segOffset);
+        // The packet that contains the cut can start before the end of the
+        // previous segment's sound.
+        if (ts <= lastAudio) continue;
+        lastAudio = ts;
         await audioSource.add(
           new mb.EncodedPacket(
             p.data,
             p.type,
-            rebaseTimestamp(p.timestamp, audioAnchor, segOffset),
+            ts,
             p.duration,
             p.sequenceNumber,
           ),

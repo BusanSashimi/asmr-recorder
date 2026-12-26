@@ -27,3 +27,54 @@ export async function microphoneSettled(): Promise<void> {
     await seen;
   } while (seen !== settling); // another mic was opened meanwhile
 }
+
+const MICROPHONE_WORKLET_NAME = "microphone-channels";
+
+/**
+ * WebKit opens a mic without echo cancellation as two channels, also when the
+ * device has one, and leaves the right one empty. Copy left to right until the
+ * right channel carries a signal, so a real stereo mic keeps its two channels.
+ */
+export const MICROPHONE_WORKLET_CODE = `
+class MicrophoneChannelsProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this._stereo = false;
+  }
+  process(inputs, outputs) {
+    const [left, right] = inputs[0];
+    if (!left) return true;
+    if (right && !this._stereo) this._stereo = right.some((x) => x !== 0);
+    outputs[0][0].set(left);
+    outputs[0][1].set(this._stereo && right ? right : left);
+    return true;
+  }
+}
+registerProcessor('${MICROPHONE_WORKLET_NAME}', MicrophoneChannelsProcessor);
+`;
+
+/** A Web Audio source for `stream` that has sound in both channels. */
+export async function createMicrophoneSource(
+  context: AudioContext,
+  stream: MediaStream,
+): Promise<AudioNode> {
+  const source = context.createMediaStreamSource(stream);
+  try {
+    const url = URL.createObjectURL(
+      new Blob([MICROPHONE_WORKLET_CODE], { type: "application/javascript" }),
+    );
+    try {
+      await context.audioWorklet.addModule(url);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    const channels = new AudioWorkletNode(context, MICROPHONE_WORKLET_NAME, {
+      outputChannelCount: [2],
+    });
+    source.connect(channels);
+    return channels;
+  } catch (error) {
+    console.warn("[Microphone] AudioWorklet unavailable; a mono mic stays in the left channel:", error);
+    return source;
+  }
+}

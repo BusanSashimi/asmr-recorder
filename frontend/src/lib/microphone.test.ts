@@ -1,5 +1,12 @@
+/// <reference types="node" />
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { MICROPHONE_SETTLE_MS, microphoneSettled, openMicrophone } from "./microphone";
+import { runInNewContext } from "node:vm";
+import {
+  MICROPHONE_SETTLE_MS,
+  MICROPHONE_WORKLET_CODE,
+  microphoneSettled,
+  openMicrophone,
+} from "./microphone";
 
 const getUserMedia = vi.fn();
 beforeEach(() => {
@@ -52,4 +59,31 @@ it("does not wait for a mic that could not be opened", async () => {
   const settled = watch();
   await vi.advanceTimersByTimeAsync(0);
   expect(settled()).toBe(true);
+});
+
+/** Returns a function that runs one block of the mic worklet: input channels in, [left, right] out. */
+function microphoneChannels() {
+  let instance!: { process: (input: Float32Array[][], output: Float32Array[][]) => boolean };
+  runInNewContext(MICROPHONE_WORKLET_CODE, {
+    AudioWorkletProcessor: class {},
+    registerProcessor: (_name: string, Ctor: new () => typeof instance) => (instance = new Ctor()),
+  });
+  return (...channels: number[]) => {
+    const output = [new Float32Array(128), new Float32Array(128)];
+    instance.process([channels.map((x) => new Float32Array(128).fill(x))], [output]);
+    return output.map((channel) => channel[127]);
+  };
+}
+
+it("records a mono mic in both channels", () => {
+  const block = microphoneChannels();
+  expect(block(0.25, 0)).toEqual([0.25, 0.25]); // WebKit: two channels, right one empty
+  expect(microphoneChannels()(0.25)).toEqual([0.25, 0.25]);
+  expect(microphoneChannels()()).toEqual([0, 0]); // no input yet
+});
+
+it("keeps the channels of a stereo mic apart, also when the right one falls silent", () => {
+  const block = microphoneChannels();
+  expect(block(0.25, -0.5)).toEqual([0.25, -0.5]);
+  expect(block(0.25, 0)).toEqual([0.25, 0]);
 });
