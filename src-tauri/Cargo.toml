@@ -29,6 +29,7 @@ filmcraft-platform = { git = "https://github.com/storytold/filmcraft", rev = "83
 filmcraft-project = { git = "https://github.com/storytold/filmcraft", rev = "8309f21a6c3f34ddf190af7fd9bfd913053a1fd5" }
 filmcraft-audio-dsp = { git = "https://github.com/storytold/filmcraft", rev = "8309f21a6c3f34ddf190af7fd9bfd913053a1fd5" }
 filmcraft-frame = { git = "https://github.com/storytold/filmcraft", rev = "8309f21a6c3f34ddf190af7fd9bfd913053a1fd5" }
+filmcraft-isobmff = { git = "https://github.com/storytold/filmcraft", rev = "8309f21a6c3f34ddf190af7fd9bfd913053a1fd5" }
 cpal_editor = { package = "cpal", version = "0.16" }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }

@@ -95,7 +95,7 @@ function ASMRRecorderContent() {
     dismissible: boolean;
   } | null>(null);
   const [saveProgress, setSaveProgress] = useState("Saving recording…");
-  const [handoffPath, setHandoffPath] = useState<string | null>(null);
+  const [handoffPaths, setHandoffPaths] = useState<string[]>([]);
   const switchMode = useCallback(
     async (next: "recording" | "editing") => {
       if (
@@ -152,7 +152,7 @@ function ASMRRecorderContent() {
             }
           : null,
       );
-      setHandoffPath(path);
+      setHandoffPaths((paths) => [...paths, path]);
     };
     const stalled = (event: Event) => {
       const message = (event as CustomEvent<string | null>).detail;
@@ -186,20 +186,35 @@ function ASMRRecorderContent() {
       window.removeEventListener("recordingStarted", started);
     };
   }, []);
+  // A take that ended with the app or its page is finished now, and then treated like one that
+  // ended by itself.
   useEffect(() => {
-    if (!handoffPath || isSaving) return;
-    const path = handoffPath;
-    setHandoffPath(null);
-    void importTake(path)
-      .then(() => switchMode("editing"))
-      .catch((e) =>
-        toast({
-          title: "Recording saved; import failed",
-          description: `${path}\n${errorMessage(e)}`,
-          variant: "destructive",
-        }),
-      );
-  }, [handoffPath, isSaving, importTake, switchMode]);
+    if (!isTauri()) return;
+    invoke<string[]>("recover_recordings")
+      .then((paths) => {
+        for (const path of paths)
+          window.dispatchEvent(
+            new CustomEvent("recordingSaved", {
+              detail: { path, interruption: "The last recording was cut off." },
+            }),
+          );
+      })
+      .catch((e) => console.error("[Recording] Recovery failed:", e));
+  }, []);
+  useEffect(() => {
+    if (!handoffPaths.length || isSaving) return;
+    setHandoffPaths([]);
+    for (const path of handoffPaths)
+      void importTake(path)
+        .then(() => switchMode("editing"))
+        .catch((e) =>
+          toast({
+            title: "Recording saved; import failed",
+            description: `${path}\n${errorMessage(e)}`,
+            variant: "destructive",
+          }),
+        );
+  }, [handoffPaths, isSaving, importTake, switchMode]);
 
   const finishClose = useCallback(
     async (save: boolean, restart: boolean) => {
