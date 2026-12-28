@@ -19,7 +19,7 @@ use parking_lot::{Condvar, Mutex};
 use tauri::ipc::{Channel, InvokeResponseBody};
 
 use crate::screen::{
-    CaptureRegion, CaptureSize, DisplayGeometry, ScreenCapture, ScreenCaptureConfig,
+    CaptureRegion, CaptureSize, DisplayGeometry, ScreenCapture, ScreenCaptureConfig, ScreenFrame,
 };
 use crate::screen_preview::PreviewError;
 
@@ -39,7 +39,7 @@ struct StreamHandle {
     /// increments it; the worker decrements before each Channel::send.
     credit: Arc<(Mutex<u32>, Condvar)>,
     #[cfg(target_os = "macos")]
-    frames: crate::latest_frame::LatestFrame<crate::screen::ScreenFrame>,
+    frames: crate::latest_frame::LatestFrame<ScreenFrame>,
 }
 
 impl StreamHandle {
@@ -159,17 +159,28 @@ fn reserve_credit(credit: &Arc<(Mutex<u32>, Condvar)>, running: &AtomicBool) -> 
 
 /// Downscale a BGRA screen frame to fit within `max_dimension` and JPEG-encode it.
 fn encode_frame(
-    rgba: RgbaImage,
-    src_w: u32,
-    src_h: u32,
+    frame: &ScreenFrame,
     max_dimension: u32,
 ) -> Result<(Vec<u8>, u32, u32), String> {
+    let (src_w, src_h) = (frame.width, frame.height);
     // Preserve aspect ratio; never upscale.
     let longest = src_w.max(src_h).max(1);
     let scale = (max_dimension as f32 / longest as f32).min(1.0);
     let target_w = ((src_w as f32 * scale).round() as u32).max(1);
     let target_h = ((src_h as f32 * scale).round() as u32).max(1);
 
+    // Frames normally arrive at their final size, which macOS encodes much faster.
+    #[cfg(target_os = "macos")]
+    if target_w == src_w
+        && target_h == src_h
+        && let Some(jpeg) = crate::jpeg_macos::encode(frame, JPEG_QUALITY as f64 / 100.0)
+    {
+        return Ok((jpeg, target_w, target_h));
+    }
+
+    // BGRA (with stride) -> packed RGBA for the image crate.
+    let rgba: RgbaImage = ImageBuffer::from_raw(src_w, src_h, frame.to_rgba())
+        .ok_or("Captured frame has an unexpected size")?;
     let resized = if target_w == src_w && target_h == src_h {
         rgba
     } else {
@@ -310,19 +321,9 @@ fn start_stream(
                 latest = newer;
             }
 
-            let (src_w, src_h) = (latest.width, latest.height);
             let timestamp_ms = latest.timestamp.as_millis() as u64;
 
-            // BGRA (with stride) -> packed RGBA for the image crate.
-            let rgba_data = latest.to_rgba();
-            let Some(rgba): Option<RgbaImage> = ImageBuffer::from_raw(src_w, src_h, rgba_data)
-            else {
-                errors += 1;
-                return_credit(&worker_credit);
-                continue;
-            };
-
-            match encode_frame(rgba, src_w, src_h, max_dimension) {
+            match encode_frame(&latest, max_dimension) {
                 Ok((jpeg, width, height)) => {
                     // 16-byte LE header: u32 width, u32 height, u64 timestamp_ms
                     let mut payload = Vec::with_capacity(16 + jpeg.len());

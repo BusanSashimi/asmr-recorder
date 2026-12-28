@@ -13,7 +13,8 @@ import {
   VolumeX,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { useEditor } from "@/contexts/editor-state";
+import { useEditor, usePlaying } from "@/contexts/editor-state";
+import { mediaVersion } from "@/lib/editor-snapshot";
 import {
   frameTick,
   integer,
@@ -24,6 +25,10 @@ import {
 } from "@/lib/editor-time";
 import type { Clip, Track, Params } from "@/types/editor";
 import { timelineScrubTime } from "@/lib/timeline-scrub";
+import { followScroll } from "@/lib/timeline-follow";
+
+// Width of the track-name column that stays in place over the scrolling tracks.
+const TRACK_LABEL_WIDTH = 112;
 
 export function EditorTimeline({
   time,
@@ -33,6 +38,7 @@ export function EditorTimeline({
   onSeek: (time: string, options?: { flush?: boolean }) => void;
 }) {
   const { snapshot, execute } = useEditor();
+  const playing = usePlaying();
   const [transition, setTransition] = useState<string | null>(null);
   const [zoom, setZoom] = useState(60);
   const [tool, setTool] = useState("select");
@@ -58,6 +64,30 @@ export function EditorTimeline({
       clearScrub();
     };
   }, [snapshot?.path, snapshot?.state.active_sequence]);
+  // During playback, page the tracks along when the playhead leaves the visible part.
+  const trackScroll = useRef<HTMLDivElement>(null);
+  const followedX = useRef<number | null>(null);
+  useEffect(() => {
+    const el = trackScroll.current;
+    // Not following while paused, or while there is no track area to scroll (the panel is
+    // hidden behind another tab): when it shows again the playhead is brought into view as at
+    // the start of playback.
+    if (!playing || !el || el.clientWidth <= TRACK_LABEL_WIDTH) {
+      followedX.current = null;
+      return;
+    }
+    const x = seconds(time) * zoom;
+    const left = scrub.current
+      ? null
+      : followScroll(
+          followedX.current,
+          x,
+          el.scrollLeft,
+          el.clientWidth - TRACK_LABEL_WIDTH,
+        );
+    followedX.current = x;
+    if (left !== null) el.scrollLeft = left;
+  }, [playing, time, zoom]);
   const seq = snapshot?.sequence;
   const tracks = seq
     ? [...seq.video_tracks].reverse().concat(seq.audio_tracks)
@@ -180,6 +210,7 @@ export function EditorTimeline({
         />
       </div>
       <div
+        ref={trackScroll}
         className="editor-track-scroll"
         onScroll={(e) =>
           setScroll({
@@ -339,6 +370,7 @@ export function EditorTimeline({
                       selection={selected}
                       selected={selected.includes(clip.id)}
                       rate={seq.settings.frame_rate}
+                      playing={playing}
                       onCommand={run}
                     />
                   ))}
@@ -408,7 +440,9 @@ function TimelineClip({
   snap,
   tracks,
   selection,
+  playing,
 }: {
+  playing: boolean;
   tool: string;
   time: string;
   snap: boolean;
@@ -582,7 +616,8 @@ function TimelineClip({
           <FramePreview
             item={clip.item}
             time={clip.source_in}
-            revision={snapshot.revision}
+            version={mediaVersion(snapshot, clip.item)}
+            hold={playing}
           />
         </div>
       )}
@@ -594,7 +629,7 @@ function TimelineClip({
             seconds(clip.duration) * Math.abs(clip.speed),
           ).toString()}
           stream={Number(clip.audio_stream ?? 0)}
-          revision={snapshot.revision}
+          version={mediaVersion(snapshot, clip.item)}
           reverse={clip.reverse}
           gain={clip.gain_db}
         />

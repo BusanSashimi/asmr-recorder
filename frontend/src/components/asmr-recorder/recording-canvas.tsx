@@ -1,4 +1,7 @@
-import { recordingTimestampUs } from "@/lib/recording-clock";
+import { startFrameTicks } from "@/lib/frame-ticker";
+import { createMicrophoneSource, openMicrophone } from "@/lib/microphone";
+import { audioPacketSeconds, recordingTimestampUs } from "@/lib/recording-clock";
+import { recordingFileStream, type Attempt } from "@/lib/recording-file";
 import { ENCODE_WORKLET_CODE } from "@/lib/encode-worklet";
 import {
   useEffect,
@@ -10,11 +13,12 @@ import {
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type {
   Output,
-  BufferTarget,
   EncodedVideoPacketSource,
   EncodedAudioPacketSource,
 } from "mediabunny";
 import { hasMediaApi } from "@/lib/utils";
+import { microphoneIssue, systemAudioIssue } from "@/lib/audio-issue";
+import { errorMessage } from "@/lib/error-message";
 import {
   startNativeSystemAudioStream,
   stopNativeSystemAudioStream,
@@ -27,7 +31,7 @@ import type {
 } from "@/types/recording";
 import { VIDEO_QUALITY_BITRATES } from "@/types/recording";
 import { computeSlots } from "@/lib/layouts";
-import { encodeQueueLimit } from "@/lib/encoder-tuning";
+import { encodeQueueLimit, H264_CODEC } from "@/lib/encoder-tuning";
 
 interface SectionSource {
   type: "video" | "canvas" | null;
@@ -59,6 +63,8 @@ interface RecordingCanvasProps {
   captureMic: boolean;
   /** Device ID of the mic to use (undefined = OS default) */
   micDeviceId?: string;
+  /** Mic stream already open for the level meter; cloned instead of reopening the mic */
+  micMonitorStream: MediaStream | null;
   /** Whether to capture system audio */
   captureSystemAudio: boolean;
   /** Bundle ID to restrict system audio to one app (undefined = whole-system mix) */
@@ -81,7 +87,7 @@ interface RecordingCanvasProps {
   pipSize: number;
   /** Video quality preset — controls encoder bitrate */
   videoQuality: VideoQuality;
-  /** Called after acquireAudioTrack with the per-source AnalyserNodes (null on stop) */
+  /** Called after acquireAudioMix with the per-source AnalyserNodes (null on stop) */
   onAnalysersChanged?: (
     mic: AnalyserNode | null,
     sys: AnalyserNode | null,
@@ -98,11 +104,17 @@ export interface RecordingCanvasRef {
 // Scale factor for recording canvas
 const RECORDING_SCALE = 1 / 1;
 
-// WebCodecs H.264 Baseline profile
-const H264_CODEC = "avc1.42001f";
-// Keyframe every 3 seconds. ASMR content is slow-moving so longer GOP is
-// fine; trim cuts can still land within 3s of the drag point.
-const KEYFRAME_INTERVAL_SECONDS = 3;
+// Keyframe every second. Seeking decodes from the previous keyframe, so this
+// roughly halves random-seek time in the editor compared with 3s, and lossless
+// trim cuts land within 1s of the drag point.
+const KEYFRAME_INTERVAL_SECONDS = 1;
+// Size of the pieces the MP4 is written to disk in: one every half second or so.
+const FILE_CHUNK_BYTES = 1024 * 1024;
+// How long a take goes on while the disk refuses its data. What cannot be written waits in
+// memory, so after this the take ends and Retry Save takes over.
+const WRITE_STALL_LIMIT_MS = 60_000;
+// When the sound cannot be encoded although its sources were opened.
+const SOUND_SETUP_FAILED = "Sound could not be set up for recording.";
 // Backpressure: when the WebCodecs encoder has more than this many frames still
 // queued, skip the current composite+encode tick. The limit is computed once per
 // recording session via encodeQueueLimit() and stored in encodeQueueLimitRef so
@@ -116,10 +128,26 @@ const AUDIO_NUM_CHANNELS = 2;
 const AUDIO_BITRATE = 256_000;
 const AAC_CODEC = "mp4a.40.2";
 
-// Inline AudioWorklet input-recorder processor. Consumes the MediaStream source
+// Inline AudioWorklet input-recorder processor. Consumes the audio mix
 // and posts per-channel Float32Arrays to the main thread for encoding. Registered
 // via Blob URL to avoid bundler/CSP issues (same approach as native-system-audio.ts).
 const ENCODE_WORKLET_NAME = "encode-source";
+
+/**
+ * End the take from inside the recorder. The recording context stops it the way the Stop button
+ * does, so what was recorded is finished and saved; `cause` keeps the reason, which the user is
+ * told with the result. Only the first failure of a take does this.
+ */
+function interruptTake(cause: { current: string | null }, message: string) {
+  if (cause.current !== null) return;
+  cause.current = message;
+  window.dispatchEvent(new Event("recordingInterrupted"));
+}
+
+/** What to say when a take leaves nothing to save: why it ended by itself, if it did. */
+function nothingRecorded(cause: string | null, otherwise: string) {
+  return cause ? `${cause} Nothing was recorded.` : otherwise;
+}
 
 // Returns a centered source crop rect so the source fills the dest without
 // distortion (analogous to CSS object-fit:cover). Returns null when source
@@ -237,6 +265,7 @@ export const RecordingCanvas = forwardRef<
     getSectionSources,
     captureMic,
     micDeviceId,
+    micMonitorStream,
     captureSystemAudio,
     systemAudioApp,
     micGain,
@@ -258,7 +287,7 @@ export const RecordingCanvas = forwardRef<
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
-  const frameIntervalRef = useRef<number | null>(null);
+  const stopFrameTicksRef = useRef<(() => void) | null>(null);
   const droppedFrameCountRef = useRef<number>(0);
   const encodeQueueLimitRef = useRef(4); // updated at record start via encodeQueueLimit()
   const recordingStartTimeRef = useRef<number>(0);
@@ -279,7 +308,6 @@ export const RecordingCanvas = forwardRef<
   const videoEncoderRef = useRef<VideoEncoder | null>(null);
   const muxerRef = useRef<{
     output: Output;
-    target: BufferTarget;
     videoSource: EncodedVideoPacketSource;
     audioSource: EncodedAudioPacketSource | null;
     videoTail: Promise<void>;
@@ -297,7 +325,13 @@ export const RecordingCanvas = forwardRef<
   // Audio recording refs
   const audioEncoderRef = useRef<AudioEncoder | null>(null);
   const captureReadyRef = useRef(false);
+  // Why the take ended by itself, if it did (see interruptTake).
+  const interruptionRef = useRef<string | null>(null);
+  // Why sound that was asked for cannot be recorded, found while a take starts. The start then
+  // ends: without this the take would be missing that sound with no sign of it.
+  const soundFailureRef = useRef<string | null>(null);
   const audioClockStartRef = useRef(0);
+  const firstAudioInputUsRef = useRef<number | null>(null);
   const lastVideoTimestampRef = useRef(-1);
   const timingRef = useRef<Record<string, number | string>>({});
   const audioStreamRef = useRef<MediaStream | null>(null);
@@ -316,6 +350,7 @@ export const RecordingCanvas = forwardRef<
   const audioLogWindowStartRef = useRef(-1); // chunk.timestamp of window start (-1 = unset)
   const captureMicRef = useRef(captureMic);
   const micDeviceIdRef = useRef(micDeviceId);
+  const micMonitorStreamRef = useRef(micMonitorStream);
   const captureSystemAudioRef = useRef(captureSystemAudio);
   const systemAudioAppRef = useRef(systemAudioApp);
   const micGainRef = useRef(micGain);
@@ -338,6 +373,7 @@ export const RecordingCanvas = forwardRef<
     onAnalysersChangedRef.current = onAnalysersChanged;
     captureMicRef.current = captureMic;
     micDeviceIdRef.current = micDeviceId;
+    micMonitorStreamRef.current = micMonitorStream;
     captureSystemAudioRef.current = captureSystemAudio;
     systemAudioAppRef.current = systemAudioApp;
     micGainRef.current = micGain;
@@ -375,6 +411,7 @@ export const RecordingCanvas = forwardRef<
     onAnalysersChanged,
     captureMic,
     micDeviceId,
+    micMonitorStream,
     captureSystemAudio,
     systemAudioApp,
     micGain,
@@ -660,7 +697,9 @@ export const RecordingCanvas = forwardRef<
 
       console.log(`[Recording] Video saved: ${savedPath}`);
       window.dispatchEvent(
-        new CustomEvent("recordingSaved", { detail: { path: savedPath } }),
+        new CustomEvent("recordingSaved", {
+          detail: { path: savedPath, interruption: interruptionRef.current },
+        }),
       );
       pendingSaveRef.current = null;
       return savedPath;
@@ -687,20 +726,71 @@ export const RecordingCanvas = forwardRef<
   }, [saveRecording]);
 
   /**
-   * Acquire a single mixed audio track from mic and/or system audio sources.
+   * Repeat an MP4 disk step until it works. While recording it retries by itself
+   * and the take waits in memory; after Stop the user decides with Retry Save.
+   */
+  const untilWritten = useCallback<Attempt>(async (step) => {
+    // Shown while the take cannot be written, and taken away when it can again.
+    const warn = (message: string | null) =>
+      window.dispatchEvent(
+        new CustomEvent("recordingWriteStalled", { detail: message }),
+      );
+    let failingSince: number | null = null;
+    for (;;) {
+      try {
+        const result = await step();
+        if (failingSince !== null) warn(null);
+        return result;
+      } catch (error) {
+        console.error("[Recording] Error writing video:", error);
+        if (captureReadyRef.current) {
+          if (failingSince === null) {
+            failingSince = performance.now();
+            warn(
+              `The take cannot be written to disk and stops if that continues for ${WRITE_STALL_LIMIT_MS / 1000} seconds. ${errorMessage(error)}`,
+            );
+          } else if (performance.now() - failingSince >= WRITE_STALL_LIMIT_MS) {
+            interruptTake(
+              interruptionRef,
+              "The take could not be written to disk.",
+            );
+          }
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+          continue;
+        }
+        if (failingSince !== null) warn(null);
+        failingSince = null;
+        onFrameErrorRef.current?.(String(error));
+        await new Promise((resolve) => {
+          window.addEventListener("retryRecordingSave", resolve, { once: true });
+          window.dispatchEvent(
+            new CustomEvent("recordingSaveFailed", {
+              detail: { message: String(error), retryable: true },
+            }),
+          );
+        });
+        window.dispatchEvent(new Event("recordingSaving"));
+      }
+    }
+  }, []);
+
+  /**
+   * Mix mic and/or system audio into one stereo node of the recording context.
    * Returns null if no audio could be acquired.
    */
-  const acquireAudioTrack = useCallback(
+  const acquireAudioMix = useCallback(
     async (
       wantMic: boolean,
       wantSystemAudio: boolean,
-    ): Promise<MediaStreamTrack | null> => {
+    ): Promise<AudioNode | null> => {
       const audioStreams: MediaStream[] = [];
 
       if (wantMic && !hasMediaApi("getUserMedia")) {
         console.warn(
           "[Audio] Microphone unavailable: navigator.mediaDevices.getUserMedia is missing in this webview.",
         );
+        soundFailureRef.current ??=
+          "The microphone is not available in this window.";
       } else if (wantMic) {
         try {
           // ASMR: disable the browser DSP that destroys quiet textures.
@@ -709,18 +799,22 @@ export const RecordingCanvas = forwardRef<
           // autoGainControl is NOT honored as a standalone constraint and
           // channelCount is unreliable — so we read back getSettings() below and
           // warn about anything the platform silently kept on.
-          const micStream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              ...(micDeviceIdRef.current
-                ? { deviceId: { exact: micDeviceIdRef.current } }
-                : {}),
-              echoCancellation: false,
-              noiseSuppression: false,
-              autoGainControl: false,
-              channelCount: AUDIO_NUM_CHANNELS,
-              sampleRate: AUDIO_SAMPLE_RATE,
-            },
-          });
+          // Clone the level meter's mic when it is open: reopening the mic
+          // pauses the audio clock mid-recording (see use-audio-monitor.ts).
+          const monitorTrack = micMonitorStreamRef.current?.getAudioTracks()[0];
+          const micStream =
+            monitorTrack?.readyState === "live"
+              ? new MediaStream([monitorTrack.clone()])
+              : await openMicrophone({
+                  ...(micDeviceIdRef.current
+                    ? { deviceId: { exact: micDeviceIdRef.current } }
+                    : {}),
+                  echoCancellation: false,
+                  noiseSuppression: false,
+                  autoGainControl: false,
+                  channelCount: AUDIO_NUM_CHANNELS,
+                  sampleRate: AUDIO_SAMPLE_RATE,
+                });
           audioStreams.push(micStream);
 
           const settings = micStream.getAudioTracks()[0]?.getSettings();
@@ -752,6 +846,7 @@ export const RecordingCanvas = forwardRef<
           }
         } catch (error) {
           console.warn("[Audio] Failed to acquire microphone:", error);
+          soundFailureRef.current ??= microphoneIssue(String(error)).message;
         }
       }
 
@@ -771,6 +866,7 @@ export const RecordingCanvas = forwardRef<
           console.log("[Audio] System audio stream acquired");
         } catch (error) {
           console.warn("[Audio] Failed to acquire system audio:", error);
+          soundFailureRef.current ??= "System audio could not be captured.";
         }
       }
 
@@ -780,7 +876,12 @@ export const RecordingCanvas = forwardRef<
       // of how many streams are active.
       const audioContext = new AudioContext({ sampleRate: AUDIO_SAMPLE_RATE });
       audioContextRef.current = audioContext;
-      const destination = audioContext.createMediaStreamDestination();
+      // The encoder reads this node directly. Going through a MediaStream delays
+      // the sound by another 50ms (measured in WebKit 625).
+      const mix = new GainNode(audioContext, {
+        channelCount: AUDIO_NUM_CHANNELS,
+        channelCountMode: "explicit",
+      });
 
       // Mic stream is always first in audioStreams (added above before sysStream).
       const micStream = wantMic ? (audioStreams[0] ?? null) : null;
@@ -790,7 +891,7 @@ export const RecordingCanvas = forwardRef<
           : null;
 
       if (micStream) {
-        const source = audioContext.createMediaStreamSource(micStream);
+        const source = await createMicrophoneSource(audioContext, micStream);
         // High-pass filter: cuts rumble and handling noise below ~80 Hz.
         // Toggled live by switching type to "allpass" (transparent bypass).
         const hpf = audioContext.createBiquadFilter();
@@ -801,7 +902,7 @@ export const RecordingCanvas = forwardRef<
         gainNode.gain.value = micMutedRef.current ? 0 : micGainRef.current;
         source.connect(hpf);
         hpf.connect(gainNode);
-        gainNode.connect(destination);
+        gainNode.connect(mix);
         micGainNodeRef.current = gainNode;
         // Leaf analyser for record-time metering (passive, no effect on the mix).
         const micAnalyser = audioContext.createAnalyser();
@@ -818,7 +919,7 @@ export const RecordingCanvas = forwardRef<
           ? 0
           : systemAudioGainRef.current;
         source.connect(gainNode);
-        gainNode.connect(destination);
+        gainNode.connect(mix);
         systemAudioGainNodeRef.current = gainNode;
         const sysAnalyser = audioContext.createAnalyser();
         sysAnalyser.fftSize = 1024;
@@ -832,7 +933,7 @@ export const RecordingCanvas = forwardRef<
         gainNode.gain.value = systemAudioMutedRef.current
           ? 0
           : systemAudioGainRef.current;
-        gainNode.connect(destination);
+        gainNode.connect(mix);
         systemAudioGainNodeRef.current = gainNode;
         const sysAnalyser = audioContext.createAnalyser();
         sysAnalyser.fftSize = 1024;
@@ -843,26 +944,26 @@ export const RecordingCanvas = forwardRef<
           sampleRate: audioContext.sampleRate,
           channels: AUDIO_NUM_CHANNELS,
           appBundleId: systemAudioAppRef.current,
-        }).catch((err) =>
-          console.warn("[Audio] Native system audio stream failed:", err),
-        );
+        }).catch((err) => {
+          console.warn("[Audio] Native system audio stream failed:", err);
+          soundFailureRef.current ??= systemAudioIssue(String(err)).message;
+        });
         nativeSystemAudioCleanupRef.current = () =>
           stopNativeSystemAudioStream(0);
       }
 
-      audioStreamRef.current = new MediaStream([
-        ...audioStreams.flatMap((s) => s.getAudioTracks()),
-        ...destination.stream.getAudioTracks(),
-      ]);
+      audioStreamRef.current = new MediaStream(
+        audioStreams.flatMap((s) => s.getAudioTracks()),
+      );
 
-      return destination.stream.getAudioTracks()[0] || null;
+      return mix;
     },
     [],
   );
 
   /**
    * Get the recording AudioContext, creating it at the preferred sample rate if
-   * one isn't already live (acquireAudioTrack creates one for multi-stream
+   * one isn't already live (acquireAudioMix creates one for multi-stream
    * mixing). WebKit may clamp the requested rate to the hardware rate, so
    * callers must read the returned context's actual `sampleRate` and configure
    * the encoder + muxer to match — that one rate keeps the AudioData, AAC
@@ -879,12 +980,12 @@ export const RecordingCanvas = forwardRef<
   }, []);
 
   /**
-   * Capture raw audio samples from a MediaStreamTrack and feed AudioData frames
+   * Capture raw audio samples from the mix and feed AudioData frames
    * into the AudioEncoder. Prefers an AudioWorkletNode (dedicated audio-render
    * thread) and falls back to ScriptProcessorNode for WKWebView compatibility.
    */
   const startAudioProcessing = useCallback(
-    async (audioTrack: MediaStreamTrack, audioEncoder: AudioEncoder) => {
+    async (source: AudioNode, audioEncoder: AudioEncoder) => {
       try {
         // Force stereo: encoder/muxer config uses AUDIO_NUM_CHANNELS.
         const channelCount = AUDIO_NUM_CHANNELS;
@@ -893,10 +994,6 @@ export const RecordingCanvas = forwardRef<
         // sample rate drives both encoder and muxer — recreating it could clamp
         // to a different rate and desync the AudioData (pitch-skew).
         const audioCtx = ensureAudioContext();
-
-        const source = audioCtx.createMediaStreamSource(
-          new MediaStream([audioTrack]),
-        );
 
         // Shared encoder-feeding helper. `channels` is one Float32Array per
         // channel (already copied — safe to read without aliasing concerns).
@@ -934,6 +1031,7 @@ export const RecordingCanvas = forwardRef<
               timestamp: timestampUs,
               data: planarData,
             });
+            firstAudioInputUsRef.current ??= timestampUs;
             audioEncoder.encode(audioData);
             audioData.close();
           } catch (error) {
@@ -1027,6 +1125,7 @@ export const RecordingCanvas = forwardRef<
         }
       } catch (error) {
         console.warn("[Audio] Failed to start audio processing:", error);
+        soundFailureRef.current ??= SOUND_SETUP_FAILED;
       }
     },
     [ensureAudioContext],
@@ -1041,7 +1140,7 @@ export const RecordingCanvas = forwardRef<
       width: number,
       height: number,
       fps: number,
-      audioTrack?: MediaStreamTrack | null,
+      audioMix?: AudioNode | null,
     ): Promise<boolean> => {
       if (typeof VideoEncoder === "undefined") return false;
 
@@ -1060,11 +1159,11 @@ export const RecordingCanvas = forwardRef<
         // rate) drives the AAC encoder; that rate then reaches the container via
         // the encoder's decoderConfig metadata, keeping AudioData, encoder, and
         // container coherent. Audio setup is
-        // isolated in its own try: if it fails we record a video-only MP4 rather
-        // than tearing the whole (verified) WebCodecs path down into a WebM
-        // fallback.
+        // isolated in its own try: if it fails the take does not start (see
+        // soundFailureRef), rather than tearing the whole (verified) WebCodecs
+        // path down into a WebM fallback.
         let audioSampleRate = AUDIO_SAMPLE_RATE;
-        if (audioTrack) {
+        if (audioMix) {
           try {
             audioSampleRate = ensureAudioContext().sampleRate;
             if (audioSampleRate !== AUDIO_SAMPLE_RATE) {
@@ -1073,11 +1172,19 @@ export const RecordingCanvas = forwardRef<
               );
             }
 
+            let firstPacketUs: number | null = null;
             audioEncoder = new AudioEncoder({
               // Fires during encoding, after `muxer` below has been assigned.
               output: (chunk, metadata) => {
+                firstPacketUs ??= chunk.timestamp;
+                const timestamp = audioPacketSeconds(
+                  chunk.timestamp,
+                  firstPacketUs,
+                  firstAudioInputUsRef.current ?? 0,
+                  audioSampleRate,
+                );
                 timingRef.current.audioOutputEnd =
-                  (chunk.timestamp + (chunk.duration ?? 0)) / 1_000_000;
+                  timestamp + (chunk.duration ?? 0) / 1_000_000;
                 timingRef.current.audioPackets =
                   Number(timingRef.current.audioPackets ?? 0) + 1;
                 try {
@@ -1098,7 +1205,9 @@ export const RecordingCanvas = forwardRef<
                         }
                       : metadata;
                   if (holder.audioSource) {
-                    const pkt = mb.EncodedPacket.fromEncodedChunk(chunk);
+                    const pkt = mb.EncodedPacket.fromEncodedChunk(chunk).clone({
+                      timestamp,
+                    });
                     const meta = holder.firstAudio ? fixedMeta : undefined;
                     holder.firstAudio = false;
                     holder.audioTail = holder.audioTail.then(() =>
@@ -1138,6 +1247,10 @@ export const RecordingCanvas = forwardRef<
               },
               error: (error) => {
                 console.error("[AudioEncoder] Error:", error);
+                interruptTake(
+                  interruptionRef,
+                  "The audio encoder stopped working.",
+                );
               },
             });
 
@@ -1163,11 +1276,9 @@ export const RecordingCanvas = forwardRef<
               audioEncoder.configure(baseAudioConfig);
             }
           } catch (audioError) {
-            // An audio-only failure must not kill the (verified) video path.
-            console.warn(
-              "[WebCodecs] Audio setup failed; recording video-only MP4:",
-              audioError,
-            );
+            // Setup goes on without the encoder; the start then ends on soundFailureRef.
+            console.warn("[WebCodecs] Audio setup failed:", audioError);
+            soundFailureRef.current ??= SOUND_SETUP_FAILED;
             try {
               audioEncoder?.close();
             } catch {
@@ -1178,10 +1289,12 @@ export const RecordingCanvas = forwardRef<
         }
         const hasAudio = audioEncoder !== null;
 
-        const target = new mb.BufferTarget();
         const output = new mb.Output({
-          format: new mb.Mp4OutputFormat({ fastStart: "in-memory" }),
-          target,
+          format: new mb.Mp4OutputFormat({ fastStart: false }),
+          target: new mb.StreamTarget(recordingFileStream(untilWritten), {
+            chunked: true,
+            chunkSize: FILE_CHUNK_BYTES,
+          }),
         });
         const videoSource = new mb.EncodedVideoPacketSource("avc");
         output.addVideoTrack(videoSource);
@@ -1196,7 +1309,6 @@ export const RecordingCanvas = forwardRef<
 
         const holder = {
           output,
-          target,
           videoSource,
           audioSource,
           videoTail: Promise.resolve(),
@@ -1222,6 +1334,7 @@ export const RecordingCanvas = forwardRef<
           error: (error) => {
             console.error("[WebCodecs] Encoder error:", error);
             onFrameErrorRef.current?.(String(error));
+            interruptTake(interruptionRef, "The video encoder stopped working.");
           },
         });
 
@@ -1235,9 +1348,9 @@ export const RecordingCanvas = forwardRef<
           latencyMode: "realtime",
         });
 
-        if (audioEncoder && audioTrack) {
+        if (audioEncoder && audioMix) {
           audioEncoderRef.current = audioEncoder;
-          await startAudioProcessing(audioTrack, audioEncoder);
+          await startAudioProcessing(audioMix, audioEncoder);
           console.log(
             `[WebCodecs] Audio encoder initialized: ${AUDIO_NUM_CHANNELS}ch @ ${audioSampleRate}Hz`,
           );
@@ -1272,7 +1385,7 @@ export const RecordingCanvas = forwardRef<
         return false;
       }
     },
-    [startAudioProcessing, ensureAudioContext, videoBitrate],
+    [startAudioProcessing, ensureAudioContext, untilWritten, videoBitrate],
   );
 
   /**
@@ -1284,10 +1397,16 @@ export const RecordingCanvas = forwardRef<
       width: number,
       height: number,
       fps: number,
-      audioTrack: MediaStreamTrack | null,
+      audioMix: AudioNode | null,
     ) => {
       const stream = canvas.captureStream(fps);
-      if (audioTrack) stream.addTrack(audioTrack);
+      if (audioMix) {
+        const destination = new MediaStreamAudioDestinationNode(
+          audioMix.context as AudioContext,
+        );
+        audioMix.connect(destination);
+        stream.addTrack(destination.stream.getAudioTracks()[0]);
+      }
       recordedChunksRef.current = [];
 
       let mimeType = "video/webm;codecs=vp9";
@@ -1324,7 +1443,10 @@ export const RecordingCanvas = forwardRef<
           window.dispatchEvent(
             new CustomEvent("recordingSaveFailed", {
               detail: {
-                message: "No video frames were captured.",
+                message: nothingRecorded(
+                  interruptionRef.current,
+                  "No video frames were captured.",
+                ),
                 retryable: false,
               },
             }),
@@ -1338,6 +1460,7 @@ export const RecordingCanvas = forwardRef<
       recorder.onerror = (event) => {
         console.error("[MediaRecorder] Recording error:", event);
         onFrameErrorRef.current?.("MediaRecorder error");
+        interruptTake(interruptionRef, "The recorder stopped working.");
       };
 
       mediaRecorderRef.current = recorder;
@@ -1447,15 +1570,20 @@ export const RecordingCanvas = forwardRef<
     }
 
     let cancelled = false;
+    // Once the fallback recorder has run, its onstop handler is what saves the take.
+    let recorderStarted = false;
 
     const startRecording = async () => {
       try {
         console.log(`[RecordingCanvas] Starting recording session`);
         recordingStartTimeRef.current = performance.now();
         captureReadyRef.current = false;
+        interruptionRef.current = null;
+        soundFailureRef.current = null;
         timingRef.current = {};
         frameCountRef.current = 0;
         lastVideoTimestampRef.current = -1;
+        firstAudioInputUsRef.current = null;
         droppedFrameCountRef.current = 0;
         lastFrameTimeRef.current = performance.now();
         audioBytesAccRef.current = 0;
@@ -1469,8 +1597,8 @@ export const RecordingCanvas = forwardRef<
         const fps = frameRateRef.current;
         encodeQueueLimitRef.current = encodeQueueLimit(width, height, fps);
 
-        // Acquire audio track if mic or system audio is enabled
-        const audioTrack = await acquireAudioTrack(
+        // Acquire audio if mic or system audio is enabled
+        const audioMix = await acquireAudioMix(
           captureMicRef.current,
           captureSystemAudioRef.current,
         );
@@ -1483,10 +1611,9 @@ export const RecordingCanvas = forwardRef<
 
         if (cancelled) {
           // A stop that races this async audio-acquire window must release every
-          // resource acquireAudioTrack created, or the native ScreenCaptureKit
+          // resource acquireAudioMix created, or the native ScreenCaptureKit
           // session (and the AudioContext) leak until app exit. Mirror the normal
           // recording-stop cleanup below.
-          if (audioTrack) audioTrack.stop();
           if (nativeSystemAudioCleanupRef.current) {
             nativeSystemAudioCleanupRef.current();
             nativeSystemAudioCleanupRef.current = null;
@@ -1507,13 +1634,15 @@ export const RecordingCanvas = forwardRef<
           width,
           height,
           fps,
-          audioTrack,
+          audioMix,
         );
+        if (soundFailureRef.current) throw new Error(soundFailureRef.current);
         if (!webCodecsReady) {
-          initializeMediaRecorder(canvas, width, height, fps, audioTrack);
+          initializeMediaRecorder(canvas, width, height, fps, audioMix);
           const recorder = mediaRecorderRef.current;
           if (!recorder) throw new Error("MediaRecorder not initialized");
           recorder.start(1000);
+          recorderStarted = true;
         }
 
         if (cancelled) return;
@@ -1525,32 +1654,12 @@ export const RecordingCanvas = forwardRef<
           ? "WebCodecs/MP4"
           : "MediaRecorder/WebM";
         console.log(
-          `[RecordingCanvas] Recording started (${method}): ${width}x${height} @ ${fps}fps${audioTrack ? " + audio" : ""}`,
+          `[RecordingCanvas] Recording started (${method}): ${width}x${height} @ ${fps}fps${audioMix ? " + audio" : ""}`,
         );
 
-        // Composite frames at the target frame rate.
-        // requestAnimationFrame gives display-synchronized timing; the drift-free
-        // accumulator (timestamp - elapsed % intervalMs) prevents missed ticks from
-        // creating debt that would otherwise burst frames on the next tick.
-        const intervalMs = 1000 / fps;
-        let lastRenderTime = 0;
-        const rAFLoop = (timestamp: number) => {
-          if (frameIntervalRef.current === null) return;
-          const elapsed = timestamp - lastRenderTime;
-          if (elapsed >= intervalMs - 1) {
-            lastRenderTime = timestamp - (elapsed % intervalMs);
-            try {
-              updateFrame();
-            } catch (error) {
-              console.error(
-                `[RecordingCanvas] Error in frame loop at frame ${frameCountRef.current}:`,
-                error,
-              );
-            }
-          }
-          frameIntervalRef.current = window.requestAnimationFrame(rAFLoop);
-        };
-        frameIntervalRef.current = window.requestAnimationFrame(rAFLoop);
+        // Composite frames at the target frame rate, also while the window is
+        // covered (requestAnimationFrame would stop).
+        stopFrameTicksRef.current = startFrameTicks(1000 / fps, updateFrame);
 
         // Watchdog to detect stalls
         watchdogIntervalRef.current = window.setInterval(() => {
@@ -1568,6 +1677,7 @@ export const RecordingCanvas = forwardRef<
       } catch (error) {
         console.error("[RecordingCanvas] Failed to start recording:", error);
         onFrameErrorRef.current?.(String(error));
+        interruptTake(interruptionRef, errorMessage(error));
       }
     };
 
@@ -1593,10 +1703,8 @@ export const RecordingCanvas = forwardRef<
         await initialization;
         console.log(`[RecordingCanvas] Cleanup - stopping recording`);
 
-        if (frameIntervalRef.current !== null) {
-          window.cancelAnimationFrame(frameIntervalRef.current);
-          frameIntervalRef.current = null;
-        }
+        stopFrameTicksRef.current?.();
+        stopFrameTicksRef.current = null;
         if (watchdogIntervalRef.current !== null) {
           clearInterval(watchdogIntervalRef.current);
           watchdogIntervalRef.current = null;
@@ -1628,11 +1736,19 @@ export const RecordingCanvas = forwardRef<
           const audioEncoder = audioEncoderRef.current;
           const muxer = muxerRef.current;
           if (videoEncoder && muxer) {
+            const discard = async () => {
+              await muxer.output.cancel().catch(() => {});
+              await invoke("discard_recording_file").catch(() => {});
+            };
             await (async () => {
               try {
                 progress("Finishing video…");
-                await videoEncoder.flush();
-                videoEncoder.close();
+                // An encoder that failed is closed already and cannot flush. What
+                // it produced until then is kept.
+                if (videoEncoder.state === "configured") {
+                  await videoEncoder.flush();
+                  videoEncoder.close();
+                }
 
                 if (audioEncoder && audioEncoder.state === "configured") {
                   progress("Finishing audio…");
@@ -1641,10 +1757,14 @@ export const RecordingCanvas = forwardRef<
                 }
 
                 if (muxedChunkCountRef.current === 0) {
+                  await discard();
                   window.dispatchEvent(
                     new CustomEvent("recordingSaveFailed", {
                       detail: {
-                        message: "No video frames were captured.",
+                        message: nothingRecorded(
+                          interruptionRef.current,
+                          "No video frames were captured.",
+                        ),
                         retryable: false,
                       },
                     }),
@@ -1662,21 +1782,34 @@ export const RecordingCanvas = forwardRef<
                 muxer.videoSource.close();
                 muxer.audioSource?.close();
                 await muxer.output.finalize();
-                const mp4Buffer = muxer.target.buffer as ArrayBuffer;
                 progress("Saving recording…");
-                console.log(
-                  `[WebCodecs] MP4 finalized: ${mp4Buffer.byteLength} bytes (${muxedChunkCountRef.current} chunks)`,
+                const savedPath = await untilWritten(() =>
+                  invoke<string>("finish_recording_file", undefined, {
+                    headers: {
+                      "x-recording-timing": JSON.stringify(timingRef.current),
+                    },
+                  }),
                 );
-                await saveRecording(mp4Buffer);
+                console.log(
+                  `[WebCodecs] MP4 saved: ${savedPath} (${muxedChunkCountRef.current} chunks)`,
+                );
+                window.dispatchEvent(
+                  new CustomEvent("recordingSaved", {
+                    detail: {
+                      path: savedPath,
+                      interruption: interruptionRef.current,
+                    },
+                  }),
+                );
               } catch (error) {
                 console.error("[WebCodecs] Error finalizing recording:", error);
                 onFrameErrorRef.current?.(String(error));
-                if (!pendingSaveRef.current)
-                  window.dispatchEvent(
-                    new CustomEvent("recordingSaveFailed", {
-                      detail: { message: String(error), retryable: false },
-                    }),
-                  );
+                await discard();
+                window.dispatchEvent(
+                  new CustomEvent("recordingSaveFailed", {
+                    detail: { message: String(error), retryable: false },
+                  }),
+                );
               }
             })();
           }
@@ -1698,17 +1831,21 @@ export const RecordingCanvas = forwardRef<
                 error,
               );
             }
-          } else {
+          } else if (!recorderStarted) {
             window.dispatchEvent(
               new CustomEvent("recordingSaveFailed", {
                 detail: {
-                  message:
+                  message: nothingRecorded(
+                    interruptionRef.current,
                     "Recording stopped before capture was ready. Try again after the source preview appears.",
+                  ),
                   retryable: false,
                 },
               }),
             );
           }
+          // Otherwise the recorder stopped by itself, and its onstop handler
+          // saves the take.
         }
 
         // Release audio resources
@@ -1732,11 +1869,11 @@ export const RecordingCanvas = forwardRef<
     };
   }, [
     isRecording,
-    acquireAudioTrack,
+    acquireAudioMix,
     initializeWebCodecs,
     initializeMediaRecorder,
     updateFrame,
-    saveRecording,
+    untilWritten,
   ]);
 
   // Set canvas size

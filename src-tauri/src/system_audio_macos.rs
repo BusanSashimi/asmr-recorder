@@ -106,7 +106,11 @@ impl SystemAudioCapture {
                 .build(),
         };
 
+        // Only the audio is used, but the stream captures the display too. Keep that part tiny.
         let stream_config = SCStreamConfiguration::new()
+            .with_width(2)
+            .with_height(2)
+            .with_minimum_frame_interval(&CMTime::new(1, 1))
             .with_captures_audio(true)
             .with_sample_rate(self.config.sample_rate as i32)
             .with_channel_count(self.config.channels as i32);

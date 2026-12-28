@@ -8,6 +8,8 @@ import {
 } from "@/components/ui/tooltip";
 import {
   Mic,
+  MicOff,
+  VolumeX,
   FolderOpen,
   FolderSearch,
   Square,
@@ -25,6 +27,7 @@ import { formatDuration } from "@/types/recording";
 import { StereoMeter } from "./audio-monitor-graphics";
 import { spring } from "@/lib/motion";
 import { computeSlots } from "@/lib/layouts";
+import { errorMessage } from "@/lib/error-message";
 import type { Update } from "@/lib/updater";
 
 interface ToolbarProps {
@@ -33,7 +36,10 @@ interface ToolbarProps {
   pendingUpdate: Update | null;
   updateProgress: number;
   isApplyingUpdate: boolean;
+  /** The update is installed and waits for a restart. */
+  updateInstalled: boolean;
   onApplyUpdate: () => void;
+  onRestartForUpdate: () => void;
   onOpenMedia?: () => void;
 }
 
@@ -43,7 +49,9 @@ export function Toolbar({
   pendingUpdate,
   updateProgress,
   isApplyingUpdate,
+  updateInstalled,
   onApplyUpdate,
+  onRestartForUpdate,
   onOpenMedia,
 }: ToolbarProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -53,6 +61,8 @@ export function Toolbar({
     sectionState,
     externalConfig,
     recordingAnalysers,
+    audioMonitor,
+    systemAudioMonitor,
     isExternalRecording,
     startExternalRecording,
     isPreparingCapture,
@@ -115,8 +125,8 @@ export function Toolbar({
     } catch (err) {
       if (err && typeof err === "object" && "kind" in err && err.kind === "cancelled") return;
       toast({
-        title: "Recording failed",
-        description: String(err),
+        title: isRecording ? "Recording failed" : "Recording did not start",
+        description: errorMessage(err),
         variant: "destructive",
       });
     }
@@ -147,6 +157,22 @@ export function Toolbar({
     (s) => s.source !== null,
   ).length;
 
+  const recordHint = !hasContent
+    ? "Add a source to start recording"
+    : isRecording
+      ? "Stop recording"
+      : isApplyingUpdate
+        ? "Recording is available again after the update"
+        : "Start recording";
+  const micChipLabel = audioMonitor.error
+    ? "Microphone not available — see the Inspector"
+    : "Microphone enabled";
+  const systemAudioChipLabel = systemAudioMonitor.error
+    ? "System audio not available — see the Inspector"
+    : "System audio enabled";
+  // A take must not start, and must not still be saving, when the app restarts.
+  const updateBlocked = isRecording || isSaving || isPreparingCapture;
+
   return (
     <div className="h-[--toolbar-h] border-b border-separator bg-surface px-3 flex items-center gap-2 shrink-0">
       {/* 1. Record / Stop hero button */}
@@ -159,14 +185,13 @@ export function Toolbar({
               size="default"
               className="rounded-full gap-1.5 tabular-nums"
               onClick={handleRecord}
-              disabled={!hasContent || isSaving || isPreparingCapture}
-              aria-label={
-                !hasContent
-                  ? "Add a source to start recording"
-                  : isRecording
-                  ? "Stop recording"
-                  : "Start recording"
+              disabled={
+                !hasContent ||
+                isSaving ||
+                isPreparingCapture ||
+                (isApplyingUpdate && !isRecording)
               }
+              aria-label={recordHint}
             >
               {isRecording ? (
                 <>
@@ -189,13 +214,7 @@ export function Toolbar({
             </Button>
           </span>
         </TooltipTrigger>
-        <TooltipContent>
-          {!hasContent
-            ? "Add a source to start recording"
-            : isRecording
-            ? "Stop recording"
-            : "Start recording"}
-        </TooltipContent>
+        <TooltipContent>{recordHint}</TooltipContent>
       </Tooltip>
 
       {/* 2. Status chips + recording meters */}
@@ -234,11 +253,23 @@ export function Toolbar({
             >
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <div className="flex items-center h-6 px-1.5 rounded-md bg-fill text-caption text-muted-foreground">
-                    <Mic className="h-3 w-3" />
+                  <div
+                    role="img"
+                    aria-label={micChipLabel}
+                    className={`flex items-center h-6 px-1.5 rounded-md text-caption ${
+                      audioMonitor.error
+                        ? "text-destructive"
+                        : "bg-fill text-muted-foreground"
+                    }`}
+                  >
+                    {audioMonitor.error ? (
+                      <MicOff className="h-3 w-3" />
+                    ) : (
+                      <Mic className="h-3 w-3" />
+                    )}
                   </div>
                 </TooltipTrigger>
-                <TooltipContent>Microphone enabled</TooltipContent>
+                <TooltipContent>{micChipLabel}</TooltipContent>
               </Tooltip>
             </motion.div>
           )}
@@ -253,11 +284,23 @@ export function Toolbar({
             >
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <div className="flex items-center h-6 px-1.5 rounded-md bg-fill text-caption text-muted-foreground">
-                    <Volume2 className="h-3 w-3" />
+                  <div
+                    role="img"
+                    aria-label={systemAudioChipLabel}
+                    className={`flex items-center h-6 px-1.5 rounded-md text-caption ${
+                      systemAudioMonitor.error
+                        ? "text-destructive"
+                        : "bg-fill text-muted-foreground"
+                    }`}
+                  >
+                    {systemAudioMonitor.error ? (
+                      <VolumeX className="h-3 w-3" />
+                    ) : (
+                      <Volume2 className="h-3 w-3" />
+                    )}
                   </div>
                 </TooltipTrigger>
-                <TooltipContent>System audio enabled</TooltipContent>
+                <TooltipContent>{systemAudioChipLabel}</TooltipContent>
               </Tooltip>
             </motion.div>
           )}
@@ -317,7 +360,7 @@ export function Toolbar({
       </Tooltip>
 
       {/* 5. Update */}
-      {pendingUpdate && !isApplyingUpdate && (
+      {pendingUpdate && !isApplyingUpdate && !updateInstalled && (
         <Tooltip>
           <TooltipTrigger asChild>
             <Button
@@ -325,7 +368,7 @@ export function Toolbar({
               size="sm"
               className="gap-1.5 text-warning hover:text-warning"
               onClick={onApplyUpdate}
-              disabled={isRecording}
+              disabled={updateBlocked}
               aria-label={`Update to v${pendingUpdate.version}`}
             >
               <ArrowDownCircle className="h-4 w-4" />
@@ -338,9 +381,32 @@ export function Toolbar({
         </Tooltip>
       )}
       {isApplyingUpdate && (
-        <span className="text-caption text-muted-foreground tabular-nums">
-          {Math.round(updateProgress * 100)}%
+        <span
+          role="status"
+          className="text-caption text-muted-foreground tabular-nums"
+        >
+          Updating… {Math.round(updateProgress * 100)}%
         </span>
+      )}
+      {updateInstalled && !isApplyingUpdate && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="gap-1.5 text-warning hover:text-warning"
+              onClick={onRestartForUpdate}
+              disabled={updateBlocked}
+              aria-label="Restart to Update"
+            >
+              <ArrowDownCircle className="h-4 w-4" />
+              <span className="hidden sm:inline">Restart to Update</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>
+            The update is installed. Restart to start using it.
+          </TooltipContent>
+        </Tooltip>
       )}
 
       {/* 6. Inspector toggle */}

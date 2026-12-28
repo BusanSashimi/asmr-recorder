@@ -1,3 +1,5 @@
+import type { EncodedPacket, EncodedPacketSink } from "mediabunny";
+
 /** A keep-range within the clip (seconds, in < out). */
 export type Segment = { in: number; out: number };
 
@@ -44,16 +46,18 @@ export function rebaseTimestamp(
 }
 
 /**
- * Should this audio packet be kept given a frame-accurate in-point?
- *
- * AAC packets are ~21 ms (1024 samples @ 48 kHz) and can't be sub-trimmed without
- * re-encoding, so we keep the first packet whose END crosses `segIn` (accepting up
- * to ~one packet of pre-roll) and drop packets that end entirely before `segIn`.
+ * The packet to start copying sound from for a cut at `cut` seconds. AAC packets
+ * are ~21 ms and can't be split, so this is the one that contains the cut, or the
+ * first one when the sound starts after the cut. `leadIn` steps further back.
  */
-export function keepAudioPacket(
-  pktStart: number,
-  pktDuration: number,
-  segIn: number,
-): boolean {
-  return pktStart + pktDuration > segIn;
+export async function findAudioStart(
+  sink: EncodedPacketSink,
+  cut: number,
+  leadIn: number,
+): Promise<EncodedPacket | null> {
+  let start = (await sink.getPacket(cut)) ?? (await sink.getFirstPacket());
+  for (let i = 0; start && i < leadIn; i++) {
+    start = (await sink.getPacket(start.timestamp - 0.001)) ?? start;
+  }
+  return start;
 }

@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
-import { useEditor } from "@/contexts/editor-state";
+import { useEditor, usePanelVisible } from "@/contexts/editor-state";
+import { mediaVersion } from "@/lib/editor-snapshot";
 import { Button } from "@/components/ui/button";
 import {
   frameTick,
@@ -33,7 +34,7 @@ export function ComparisonPanel({ time }: { time: string }) {
           <figure>
             <FramePreview
               time={reference}
-              revision={snapshot.revision}
+              version={snapshot.revision}
               width={320}
               label="Reference frame"
             />
@@ -42,7 +43,7 @@ export function ComparisonPanel({ time }: { time: string }) {
           <figure>
             <FramePreview
               time={time}
-              revision={snapshot.revision}
+              version={snapshot.revision}
               width={320}
               label="Current frame"
             />
@@ -105,7 +106,7 @@ export function TrimPanel() {
               time={String(
                 (clip.reverse ? !i : i) ? (last > first ? last : first) : first,
               )}
-              revision={snapshot.revision}
+              version={mediaVersion(snapshot, clip.item)}
               width={320}
               label={`${edge} frame`}
             />
@@ -145,7 +146,6 @@ export function TrimPanel() {
 
 type TrimSide = { item: string; mediaTime: string; name: string };
 type TrimMonitor = {
-  revision: string;
   active: boolean;
   edge: string;
   kind: string;
@@ -155,7 +155,8 @@ type TrimMonitor = {
   playAround?: object;
 };
 function DynamicTrim({ clip }: { clip: string }) {
-  const { execute } = useEditor();
+  const { snapshot, execute } = useEditor();
+  const visible = usePanelVisible();
   const [monitor, setMonitor] = useState<TrimMonitor | null>(null);
   const [kind, setKind] = useState("ripple");
   const [error, setError] = useState<string | null>(null);
@@ -165,6 +166,7 @@ function DynamicTrim({ clip }: { clip: string }) {
       .catch((e) => setError(String(e)));
   };
   useEffect(() => {
+    if (!visible) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
@@ -183,9 +185,14 @@ function DynamicTrim({ clip }: { clip: string }) {
     return () => {
       stopped = true;
       clearTimeout(timer);
-      void invoke("editor_transport", { action: "pause" }).catch(() => {});
     };
-  }, []);
+  }, [visible]);
+  useEffect(
+    () => () => {
+      void invoke("editor_transport", { action: "pause" }).catch(() => {});
+    },
+    [],
+  );
   return (
     <section className="mt-3">
       <h3 className="editor-section-title">Dynamic Trim</h3>
@@ -216,11 +223,11 @@ function DynamicTrim({ clip }: { clip: string }) {
           <div className="grid grid-cols-2 gap-2 mt-2">
             {(["outgoing", "incoming"] as const).map((side) => (
               <figure key={side}>
-                {monitor[side] ? (
+                {monitor[side] && snapshot ? (
                   <FramePreview
                     item={monitor[side].item}
                     time={monitor[side].mediaTime}
-                    revision={monitor.revision}
+                    version={mediaVersion(snapshot, monitor[side].item)}
                     width={320}
                     label={side}
                   />

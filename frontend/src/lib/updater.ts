@@ -1,5 +1,5 @@
 import { check, type Update } from "@tauri-apps/plugin-updater";
-import { relaunch } from "@tauri-apps/plugin-process";
+export { relaunch } from "@tauri-apps/plugin-process";
 
 export type { Update };
 
@@ -12,6 +12,10 @@ export async function checkForUpdate(): Promise<Update | null> {
   }
 }
 
+/**
+ * Downloads and installs the update. It does not restart the app: the caller does that once no
+ * recording, save or export is running.
+ */
 export async function applyUpdate(
   update: Update,
   onProgress?: (fraction: number) => void
@@ -26,5 +30,4 @@ export async function applyUpdate(
       if (total > 0) onProgress?.(got / total);
     }
   });
-  await relaunch();
 }

@@ -1,7 +1,7 @@
 # ASMR Recorder — Design System
 
 Source of truth for the app's UI. Derived from `.claude/skills/apple-design.md` (cited as §N).
-Platform: Tauri v2 on macOS 14+ (WKWebView ≈ Safari 17). Default window 800×600 (≈572px usable under the native title bar).
+Platform: Tauri v2 on macOS 14+ (WKWebView ≈ Safari 17). Default window 800×600 (≈572px usable under the native title bar); this is also the minimum window size.
 
 ## 0. Principles for this app
 

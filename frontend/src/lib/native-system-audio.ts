@@ -22,30 +22,54 @@ export { parseAudioChunkHeader } from "./audio-wire";
  */
 
 const WORKLET_PROCESSOR_NAME = "ring-buffer-source";
+// Chunks per acknowledgement. The backend stops after MAX_INFLIGHT (8) unacknowledged ones.
+const ACK_EVERY = 4;
 
 // Inline AudioWorklet ring-buffer source processor registered via a Blob URL.
 // The processor queues per-channel Float32Arrays sent from the main thread and
-// drains them into the output block on each process() call (128 frames). Overflow
-// (>64 queued chunks) drops the oldest; underflow fills with silence.
-const WORKLET_CODE = `
+// drains them into the output block on each process() call (128 frames).
+// Whatever is queued is how far system audio lags the video, so keep that short
+// and the same in every take: start with 50ms, enough for chunks of 20ms that
+// arrive late, and start over with silence when it runs dry. More piles up when
+// chunks arrive while the audio clock is paused. If at least 50ms was left over
+// for a quarter of a second, drop the oldest audio so that 30ms is.
+export const RING_BUFFER_WORKLET_CODE = `
 class RingBufferSourceProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this._q = [];
     this._off = 0;
+    this._queued = 0;
+    this._playing = false;
+    this._least = Infinity;
+    this._checkIn = sampleRate / 4;
     this.port.onmessage = ({ data }) => {
-      if (this._q.length < 64) this._q.push(data);
+      this._q.push(data);
+      this._queued += data[0].length;
+      if (this._queued > sampleRate * 0.2) this._skip(this._queued - sampleRate * 0.05);
     };
+  }
+  _skip(frames) {
+    for (let left = Math.round(frames); left > 0; ) {
+      const take = Math.min(left, this._q[0][0].length - this._off);
+      this._advance(take);
+      left -= take;
+    }
+  }
+  _advance(frames) {
+    this._queued -= frames;
+    this._off += frames;
+    if (this._off >= this._q[0][0].length) { this._q.shift(); this._off = 0; }
   }
   process(_, outputs) {
     const out = outputs[0];
     if (!out || !out.length) return true;
     const n = out[0].length;
+    if (this._queued >= sampleRate * 0.05) this._playing = true;
     let w = 0;
-    while (w < n && this._q.length > 0) {
+    while (this._playing && w < n && this._q.length > 0) {
       const ch = this._q[0];
-      const avail = ch[0].length - this._off;
-      const take = Math.min(n - w, avail);
+      const take = Math.min(n - w, ch[0].length - this._off);
       for (let c = 0; c < out.length; c++) {
         out[c].set(
           ch[Math.min(c, ch.length - 1)].subarray(this._off, this._off + take),
@@ -53,10 +77,19 @@ class RingBufferSourceProcessor extends AudioWorkletProcessor {
         );
       }
       w += take;
-      this._off += take;
-      if (this._off >= ch[0].length) { this._q.shift(); this._off = 0; }
+      this._advance(take);
     }
-    if (w < n) for (const c of out) c.fill(0, w);
+    if (w < n) {
+      this._playing = false;
+      for (const c of out) c.fill(0, w);
+    }
+    this._least = Math.min(this._least, this._queued);
+    this._checkIn -= n;
+    if (this._checkIn <= 0) {
+      if (this._least > sampleRate * 0.05) this._skip(this._least - sampleRate * 0.03);
+      this._least = Infinity;
+      this._checkIn = sampleRate / 4;
+    }
     return true;
   }
 }
@@ -88,7 +121,7 @@ async function buildAudioSource(
   // Try AudioWorklet first. WKWebView may or may not support it; check before use.
   if (audioCtx.audioWorklet) {
     try {
-      const blob = new Blob([WORKLET_CODE], { type: "application/javascript" });
+      const blob = new Blob([RING_BUFFER_WORKLET_CODE], { type: "application/javascript" });
       const url = URL.createObjectURL(blob);
       await audioCtx.audioWorklet.addModule(url);
       URL.revokeObjectURL(url);
@@ -217,8 +250,12 @@ export async function startNativeSystemAudioStream(
 
   const channel = new Channel<ArrayBuffer>();
 
-  const ack = () =>
-    invoke("ack_system_audio_chunk", { sectionIndex }).catch(() => {});
+  let unacked = 0;
+  const ack = () => {
+    if (++unacked < ACK_EVERY) return;
+    invoke("ack_system_audio_chunk", { sectionIndex, count: unacked }).catch(() => {});
+    unacked = 0;
+  };
 
   channel.onmessage = (buf: ArrayBuffer) => {
     const header = parseAudioChunkHeader(buf);

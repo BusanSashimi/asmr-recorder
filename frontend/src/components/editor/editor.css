@@ -401,6 +401,13 @@ button.editor-list-row:hover {
   display: flex;
   flex-direction: column;
 }
+/* dockview-react wraps each panel in a block-level .dv-react-part. The flex chain has to continue
+   through it, or the panel takes its content height and nothing in it can scroll. */
+.dockview-theme-asmr .dv-content-container > .dv-react-part {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
 .dockview-theme-asmr .editor-timeline {
   flex: 1;
   max-height: none;

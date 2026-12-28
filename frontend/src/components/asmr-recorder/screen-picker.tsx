@@ -7,6 +7,7 @@ import { ScreenPickerController, type PreviewError } from "@/lib/screen-picker";
 import type { DisplayInfo } from "@/lib/native-screen";
 import type { ScreenRegion } from "@/types/recording";
 import { toast } from "@/hooks/use-toast";
+import { errorMessage } from "@/lib/error-message";
 import { RegionSelector } from "./region-selector";
 
 interface ScreenPickerProps {
@@ -25,7 +26,7 @@ export function ScreenPicker({ onClose, onConfirm }: ScreenPickerProps) {
 
   const openSettings = async () => {
     try { await invoke("open_screen_recording_settings"); }
-    catch (error) { toast({ title: "Could not open System Settings", description: String(error), variant: "destructive" }); }
+    catch (error) { toast({ title: "Could not open System Settings", description: errorMessage(error), variant: "destructive" }); }
   };
   const permission = state.error?.kind === "permissionDenied";
   const issue = (error: PreviewError) => (

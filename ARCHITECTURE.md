@@ -14,16 +14,24 @@ Rust recording pipeline was deleted — see
 2. **Encode** — canvas frames are encoded in-browser by the WebCodecs `VideoEncoder` (H.264);
    mic/system audio is encoded by `AudioEncoder` (AAC). Frames are encoded at full resolution
    (no downscaling), in `recording-canvas.tsx`.
+   The frame loop is timed by a worker (`frontend/src/lib/frame-ticker.ts`) because WebKit stops
+   `requestAnimationFrame` while the window is covered, minimised or on another Space.
+   `keep_running_when_hidden` (`src-tauri/src/lib.rs`) also stops App Nap from slowing the page
+   down in that state; it uses a private WebKit setting because no public one has this effect.
 3. **Mux** — encoded packets are muxed to MP4 with **`mediabunny`** (`Output` +
    `Mp4OutputFormat` + `EncodedVideo/AudioPacketSource`). mediabunny is the project's single
    muxer for both recording and trimming — the previously-used `mp4-muxer` was migrated off and
    removed (see [ai-dev/doc/mp4-muxer-to-mediabunny-migration.md](ai-dev/doc/mp4-muxer-to-mediabunny-migration.md)).
-4. **Save** — the finished MP4 `ArrayBuffer` is sent to Rust's `save_media_recording` over a
-   **raw-byte** Tauri IPC (`src-tauri/src/lib.rs:15-20`, `InvokeBody::Raw`) and written to disk.
-   No base64, so there is no string-length size cap on long recordings.
+4. **Save** — the MP4 is written to disk while it is being recorded, so memory use does not grow
+   with the length of the take. `recordingFileStream` (`frontend/src/lib/recording-file.ts`) sends
+   1 MiB pieces with their file position over a **raw-byte** Tauri IPC to a `.partial` file
+   (`src-tauri/src/recording_file.rs`), which gets its final name once the take is complete. If a
+   write fails, the rest of the take waits in memory until the disk accepts it or the user presses
+   Retry Save. The MP4 index (`moov`) is at the end of the file, so a `.partial` left by a crash is
+   not playable.
 
-If WebCodecs is unavailable the canvas falls back to `MediaRecorder` (WebM); the same raw-byte
-save command handles both.
+If WebCodecs is unavailable the canvas falls back to `MediaRecorder` (WebM), which is kept in memory
+and saved in one piece by `save_media_recording`.
 
 ### The WKWebView AAC quirk
 
@@ -39,13 +47,21 @@ mediabunny exactly as it did to mp4-muxer.
 blocked — so screen and system audio are captured natively via ScreenCaptureKit and streamed to
 the frontend over Tauri `Channel`s.
 
+Opening a microphone pauses every `AudioContext` clock several times during the next 5 s, and that
+clock times both tracks. Every mic is therefore opened with `openMicrophone`
+(`frontend/src/lib/microphone.ts`), and Record stays in "Preparing…" until the last one has settled.
+Listing devices does not open one: the list is read once the mic monitor runs, and only the camera
+dialog opens a camera to learn the camera names.
+
 | Module (`src-tauri/src/`) | Responsibility |
 | ------------------------- | -------------- |
 | `screen_stream.rs`        | SCK screen frames → JPEG → frontend over a `Channel` (with ack backpressure) |
+| `jpeg_macos.rs`           | JPEG encoding of those frames with ImageIO (the `image` crate remains for resized frames and other platforms) |
+| `recording_file.rs`       | The MP4 being recorded: open, write at a position, finish, discard |
 | `system_audio_stream.rs`  | SCK system / per-app audio → interleaved PCM over a `Channel` |
 | `screen.rs` / `system_audio.rs` | Capture config + cfg-gated platform selection (macOS → `screencapturekit`; non-macOS → `cpal`/`scrap` fallback stubs) |
 | `recording.rs`            | Device / running-app enumeration (`list_audio_apps`) |
-| `lib.rs`                  | Plugin + command wiring and the `save_media_recording` save command |
+| `lib.rs`                  | Plugin + command wiring, the recording-file commands and `save_media_recording` (trim export, WebM fallback) |
 | `main.rs`                 | 4-line shim → `asmr_recorder_lib::run()` |
 
 Native screen targets come from the recording layout's pixel requirements and the
@@ -102,6 +118,23 @@ ScreenCaptureKit uses Swift interop, so the binary must be launched with
 preceding keyframe, with an opt-in frame-accurate mode that re-encodes only the leading partial
 GOP. Export reuses the same raw-byte `save_media_recording` IPC. See
 [ai-dev/doc/trim-editor-v2-multisegment.md](ai-dev/doc/trim-editor-v2-multisegment.md).
+
+## Editing Mode
+
+`frontend/src/components/editor/` is the UI and `src-tauri/src/editor.rs` the bridge to the pinned
+FilmCraft engine (see [docs/filmcraft-migration.md](docs/filmcraft-migration.md)). To keep playback
+smooth:
+
+- **Snapshot** — `editor_snapshot` returns nothing when the `stamp` the frontend already has is still
+  right. The stamp covers everything the UI shows except playheads, which follow the transport. The
+  command list is fetched once (`editor_commands`); `completeSnapshot`
+  (`frontend/src/lib/editor-snapshot.ts`) puts the pieces together.
+- **Hidden panels** — dockview keeps a panel mounted behind another tab. Its editor context is frozen
+  until it is shown again, and a panel with its own timer or queries has to stop them when
+  `usePanelVisible()` is false.
+- **Playhead** — only components that call `usePlayhead()` redraw while it moves.
+- **Pictures** — thumbnails and waveforms of a media file are cached by `mediaVersion`, not by the
+  project revision, so an edit does not load them again.
 
 ## Distribution
 

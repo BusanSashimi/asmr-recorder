@@ -13,6 +13,7 @@ const MONITOR_CHANNELS = 2;
 const IDLE: AudioMonitorState = {
   active: false,
   error: null,
+  stream: null,
   analyserL: null,
   analyserR: null,
   analyserMix: null,
@@ -24,11 +25,13 @@ const IDLE: AudioMonitorState = {
  * Tauri-only (returns IDLE in a plain browser). Starts an SCK stream on the
  * reserved section index 99 and routes PCM through AnalyserNodes — never to
  * speakers (zero-gain sink). Caller must gate `enabled` off while recording
- * to avoid two concurrent SCK streams.
+ * to avoid two concurrent SCK streams. Change `attempt` to start the stream again
+ * after a failure.
  */
 export function useSystemAudioMonitor(
   enabled: boolean,
   appBundleId?: string,
+  attempt = 0,
 ): AudioMonitorState {
   const [state, setState] = useState<AudioMonitorState>(IDLE);
 
@@ -103,7 +106,7 @@ export function useSystemAudioMonitor(
         ctx.resume().catch(() => {});
 
         if (cancelled) return teardown();
-        setState({ active: true, error: null, analyserL, analyserR, analyserMix });
+        setState({ active: true, error: null, stream: null, analyserL, analyserR, analyserMix });
       } catch (e) {
         if (!cancelled) setState({ ...IDLE, error: String(e) });
         teardown();
@@ -116,7 +119,7 @@ export function useSystemAudioMonitor(
       setState(IDLE);
       teardown();
     };
-  }, [enabled, appBundleId]);
+  }, [enabled, appBundleId, attempt]);
 
   return state;
 }

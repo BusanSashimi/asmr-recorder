@@ -16,7 +16,8 @@ import {
   Repeat2,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { useEditor } from "@/contexts/editor-state";
+import { useEditor, usePanelVisible } from "@/contexts/editor-state";
+import { mediaVersion } from "@/lib/editor-snapshot";
 import {
   frameTick,
   timecode,
@@ -41,6 +42,7 @@ export function EditorViewer({
   programTransport?: ProgramTransport;
 }) {
   const { snapshot, execute } = useEditor();
+  const visible = usePanelVisible();
   const canvas = useRef<HTMLCanvasElement>(null);
   const viewer = useRef<HTMLDivElement>(null);
   const program = useSyncExternalStore(
@@ -61,6 +63,7 @@ export function EditorViewer({
   const timeRef = useRef(time);
   const revisionRef = useRef(snapshot?.revision);
   const lastFrame = useRef("");
+  const wake = useRef(() => {});
   timeRef.current = time;
   revisionRef.current = snapshot?.revision;
   const transport = useCallback(
@@ -98,10 +101,15 @@ export function EditorViewer({
     !snapshot?.project.items[sourceMedia]?.kind.Media?.info.video;
   useEffect(() => {
     if (!(source ? sourceItem : snapshot?.state.active_sequence)) return;
+    // Behind another tab only the program goes on: its status moves the timeline's playhead.
+    if (source && !visible) return;
     let cancelled = false;
+    let running = false;
     let wasActive = false;
     let timer: ReturnType<typeof setTimeout>;
     async function frame() {
+      running = true;
+      let settled = false;
       let version = programTransport?.version ?? 0;
       try {
         const statusVersion = version;
@@ -136,7 +144,7 @@ export function EditorViewer({
         const rev = revisionRef.current;
         const width = Math.round(viewer.current?.clientWidth ?? 640);
         const key = `${snapshot?.path}:${source ? sourceItem : snapshot?.state.active_sequence}:${rev}:${at}:${width}`;
-        if (!audioOnly && key !== lastFrame.current) {
+        if (visible && !audioOnly && key !== lastFrame.current) {
           const raw = await invoke<ArrayBuffer>("editor_frame", {
             time: at,
             width,
@@ -169,20 +177,30 @@ export function EditorViewer({
           lastFrame.current = key;
           setError(null);
         }
+        settled = true;
       } catch (e) {
         if (!cancelled && (!programTransport || programTransport.isCurrent(version)))
           setError(String(e));
       } finally {
+        running = false;
+        // A paused program is woken when something changes; the slow check is for the rest, such
+        // as a resized panel. Source playback can start without telling this component.
         if (!cancelled)
           timer = setTimeout(
             () => {
               void frame();
             },
-            playing ? 16 : 80,
+            playing ? 16 : programTransport && settled ? 1000 : 80,
           );
       }
     }
     void frame();
+    // A frame already on its way notices the change itself and is not settled.
+    wake.current = () => {
+      if (running || cancelled) return;
+      clearTimeout(timer);
+      void frame();
+    };
     return () => {
       cancelled = true;
       clearTimeout(timer);
@@ -196,7 +214,11 @@ export function EditorViewer({
     source,
     audioOnly,
     programTransport,
+    visible,
   ]);
+  useEffect(() => {
+    if (!playing) wake.current();
+  }, [time, snapshot, playing]);
   useEffect(
     () => () => {
       void invoke("editor_transport", { action: "pause", time: null }).catch(
@@ -245,7 +267,7 @@ export function EditorViewer({
                 duration={String(
                   BigInt(snapshot.source.end) - BigInt(snapshot.source.start),
                 )}
-                revision={snapshot.revision}
+                version={mediaVersion(snapshot, snapshot.source.media)}
               />
               <span
                 className="absolute top-0 bottom-0 border-l border-accent"

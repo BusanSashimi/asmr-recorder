@@ -1,3 +1,4 @@
+import * as mb from "mediabunny";
 import { describe, it, expect } from "vitest";
 import {
   splitSegment,
@@ -5,7 +6,7 @@ import {
   formatTime,
   MIN_SEG,
   rebaseTimestamp,
-  keepAudioPacket,
+  findAudioStart,
 } from "./trim-segments";
 
 describe("splitSegment", () => {
@@ -136,26 +137,50 @@ describe("rebaseTimestamp", () => {
   });
 });
 
-describe("keepAudioPacket", () => {
-  const segIn = 8.0;
-  const dur = 0.0213; // one AAC packet @ 48kHz (1024 samples)
+describe("findAudioStart", () => {
+  /** A sound track of 21.333 ms packets that starts at `first` seconds. */
+  async function sink(first: number) {
+    const output = new mb.Output({
+      format: new mb.Mp4OutputFormat({ fastStart: "in-memory" }),
+      target: new mb.BufferTarget(),
+    });
+    const source = new mb.EncodedAudioPacketSource("aac");
+    output.addAudioTrack(source);
+    await output.start();
+    for (let i = 0; i < 20; i++)
+      await source.add(
+        new mb.EncodedPacket(new Uint8Array(8), "key", first + (i * 1024) / 48000, 1024 / 48000),
+        i ? undefined : {
+          decoderConfig: {
+            codec: "mp4a.40.2",
+            numberOfChannels: 2,
+            sampleRate: 48000,
+            description: new Uint8Array([0x11, 0x90]),
+          },
+        },
+      );
+    await output.finalize();
+    const input = new mb.Input({
+      formats: mb.ALL_FORMATS,
+      source: new mb.BufferSource(output.target.buffer!),
+    });
+    return new mb.EncodedPacketSink((await input.getPrimaryAudioTrack())!);
+  }
 
-  it("drops a packet that ends entirely before seg.in", () => {
-    expect(keepAudioPacket(7.95, dur, segIn)).toBe(false); // ends at ~7.971 < 8.0
+  it("finds the packet that contains the cut", async () => {
+    const start = await findAudioStart(await sink(0), 0.05, 0);
+    expect(start!.timestamp).toBeCloseTo(2 * 0.021333, 4);
   });
 
-  it("keeps the packet straddling seg.in (its end crosses the in-point)", () => {
-    expect(keepAudioPacket(7.99, dur, segIn)).toBe(true); // ends at ~8.011 > 8.0
+  it("finds the sound of a take whose picture starts first", async () => {
+    // The user's takes of 2026-10-19: picture at 0, sound at 18.7 ms. The cut used
+    // to find no packet, and the exported file had no sound.
+    const start = await findAudioStart(await sink(0.018667), 0, 2);
+    expect(start!.timestamp).toBeCloseTo(0.018667, 4);
   });
 
-  it("keeps a packet that starts at or after seg.in", () => {
-    expect(keepAudioPacket(8.0, dur, segIn)).toBe(true);
-    expect(keepAudioPacket(8.5, dur, segIn)).toBe(true);
-  });
-
-  it("treats an unknown (0) duration as a point at pktStart", () => {
-    // with no duration, only packets strictly after seg.in survive
-    expect(keepAudioPacket(7.99, 0, segIn)).toBe(false);
-    expect(keepAudioPacket(8.01, 0, segIn)).toBe(true);
+  it("steps back over the hidden packets at the start of a take", async () => {
+    const start = await findAudioStart(await sink(-0.044), 0, 2);
+    expect(start!.timestamp).toBeCloseTo(-0.044, 4);
   });
 });

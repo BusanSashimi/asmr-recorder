@@ -126,7 +126,13 @@ Profile capture using a certificate-signed **release** `.app`; debug builds leav
 
 Web Inspector is enabled in local release builds through Tauri's `devtools` feature. On macOS, press **⌘ Option I** or right-click and choose **Inspect Element**.
 
-On macOS 27 with the pinned Rust 1.95 toolchain, set `CARGO_PROFILE_RELEASE_STRIP=none` and `CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none` for local release builds. This avoids an upstream Mach-O stripping problem that prevents compiler plugins from loading; optimization remains enabled. See the [Rust compiler issue](https://github.com/rust-lang/rust/issues/157750). Use the existing certificate through `APPLE_SIGNING_IDENTITY` for local signing.
+On macOS 27 the pinned Rust 1.95 toolchain can strip compiler plugins into files that no longer load. `src-tauri/Cargo.toml` therefore strips only the app itself, so release builds need no extra settings. See the [Rust compiler issue](https://github.com/rust-lang/rust/issues/157750).
+
+For a locally signed release app, name the existing certificate and skip the updater files:
+
+```bash
+APPLE_SIGNING_IDENTITY="Apple Development: …" npm run tauri -- build --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
+```
 
 ---
 

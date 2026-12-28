@@ -9,7 +9,7 @@ export function Waveform({
   start,
   duration,
   stream = 0,
-  revision,
+  version,
   reverse = false,
   gain = 0,
 }: {
@@ -17,11 +17,12 @@ export function Waveform({
   start: string;
   duration: string;
   stream?: number;
-  revision: string;
+  /** Changes when the sound may have: see `mediaVersion`. */
+  version: string;
   reverse?: boolean;
   gain?: number;
 }) {
-  const key = `${revision}:${item}:${stream}:${start}:${duration}`;
+  const key = `${version}:${item}:${stream}:${start}:${duration}`;
   const [result, setResult] = useState<{
     key: string;
     peaks?: Peaks;

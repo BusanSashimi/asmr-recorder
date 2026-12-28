@@ -26,19 +26,20 @@ export function CameraSelectModal({
   sectionIndex,
 }: CameraSelectModalProps) {
   const { browserDevices, fetchBrowserDevices } = useRecordingContext();
+  const [listed, setListed] = useState(false);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [previewStream, setPreviewStream] = useState<MediaStream | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
 
-  // Filter to only video input devices
-  const cameras = browserDevices.filter(device => device.kind === "videoinput");
+  // Filter to only video input devices. Until a camera has been opened, WebKit reports one without an id.
+  const cameras = browserDevices.filter(device => device.kind === "videoinput" && device.deviceId);
 
   // Fetch devices when modal opens
   useEffect(() => {
     if (open) {
-      fetchBrowserDevices();
+      void fetchBrowserDevices().finally(() => setListed(true));
     }
   }, [open, fetchBrowserDevices]);
 
@@ -121,6 +122,7 @@ export function CameraSelectModal({
       setPreviewStream(null);
     }
     setSelectedDeviceId(null);
+    setListed(false);
     onOpenChange(false);
   };
 
@@ -171,7 +173,9 @@ export function CameraSelectModal({
           <p className="text-headline text-foreground">Available Cameras</p>
           {cameras.length === 0 ? (
             <p className="text-callout text-muted-foreground">
-              No cameras found. Please connect a camera and try again.
+              {listed
+                ? "No cameras found. Please connect a camera and try again."
+                : "Looking for cameras…"}
             </p>
           ) : (
             <div className="flex flex-col max-h-48 overflow-y-auto">

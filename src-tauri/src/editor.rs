@@ -187,15 +187,40 @@ fn decode(value: Value, depth: usize) -> Result<Value, String> {
     }
 }
 
+/// Identifies what a snapshot shows, so an unchanged one is not sent again. Playheads are left
+/// out: playback moves them all the time and the frontend follows them through the transport.
+fn stamp(s: &mut Session) -> Result<String, String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let jobs = s
+        .execute("jobs.list", json!({}))
+        .map_err(|e| e.to_string())?;
+    let mut state = json!(s.state);
+    if let Some(state) = state.as_object_mut() {
+        state.remove("playheads");
+        state.remove("source_playhead");
+    }
+    let shown = json!([
+        s.revision,
+        s.is_dirty(),
+        s.path,
+        s.voiceover.recording(),
+        s.recovery_candidates(),
+        jobs,
+        state
+    ]);
+    let mut hash = DefaultHasher::new();
+    shown.to_string().hash(&mut hash);
+    Ok(format!("{:016x}", hash.finish()))
+}
+
+/// The active sequence is `project.items[state.active_sequence]`, and the command list comes from
+/// `editor_commands`; only the commands that cannot run now are listed here, with the reason.
 fn snapshot(s: &mut Session) -> Result<Value, String> {
-    let commands: Vec<Value> = filmcraft_engine::command_specs()
+    let disabled: serde_json::Map<String, Value> = filmcraft_engine::command_specs()
         .iter()
-        .map(|c| {
-            let reason = (c.enabled)(s).err();
-            json!({"id":c.id,"label":c.label,"menu":c.menu,"shortcut":c.shortcut,
-            "params":c.params,"enabled":reason.is_none(),"reason":reason})
-        })
+        .filter_map(|c| Some((c.id.to_string(), json!((c.enabled)(s).err()?))))
         .collect();
+    let stamp = stamp(s)?;
     let jobs = s
         .execute("jobs.list", json!({}))
         .map_err(|e| e.to_string())?;
@@ -203,18 +228,40 @@ fn snapshot(s: &mut Session) -> Result<Value, String> {
         .execute("history.list", json!({}))
         .map_err(|e| e.to_string())?;
     Ok(lossless(
-        json!({"revision":s.revision,"dirty":s.is_dirty(),"path":s.path,
-        "project":s.project,"state":s.state,"sequence":s.active_sequence(),
+        json!({"stamp":stamp,"revision":s.revision,"dirty":s.is_dirty(),"path":s.path,
+        "project":s.project,"state":s.state,
         "duration":s.active_sequence().map(|q| q.duration()),
         "source":s.state.source_item.and_then(|id|filmcraft_engine::clip_ops::source_view(s,id)).map(|v|{let mut value=v.to_json(s.state.source_playhead);value["rate"]=json!(v.rate);value}),
-        "voiceover":s.voiceover.recording(),"commands":commands,"jobs":jobs,"history":history,
+        "voiceover":s.voiceover.recording(),"disabled":disabled,"jobs":jobs,"history":history,
         "recovery":s.recovery_candidates()}),
     ))
 }
 
+/// `None` when nothing has changed since the snapshot stamped `known`.
 #[tauri::command]
-pub async fn editor_snapshot(editor: tauri::State<'_, Editor>) -> Result<Value, String> {
-    editor.call(snapshot).await
+pub async fn editor_snapshot(
+    editor: tauri::State<'_, Editor>,
+    known: Option<String>,
+) -> Result<Option<Value>, String> {
+    editor
+        .call(move |s| {
+            if known.is_some() && known == Some(stamp(s)?) {
+                return Ok(None);
+            }
+            snapshot(s).map(Some)
+        })
+        .await
+}
+
+/// The parts of every command that never change.
+#[tauri::command]
+pub async fn editor_commands() -> Value {
+    filmcraft_engine::command_specs()
+        .iter()
+        .map(|c| {
+            json!({"id":c.id,"label":c.label,"menu":c.menu,"shortcut":c.shortcut,"params":c.params})
+        })
+        .collect()
 }
 
 #[tauri::command]
@@ -479,6 +526,53 @@ mod tests {
     }
 
     #[test]
+    fn stamp_follows_what_the_editor_shows_but_not_the_playhead() {
+        let mut s = Session::default();
+        s.execute("file.newSequence", json!({"name":"Test","fps":30}))
+            .unwrap();
+        s.execute("file.newColorMatte", json!({"color":"#336699","seconds":2}))
+            .unwrap();
+        let item = s.state.project_selection[0];
+        let placed = json!({"item":item.0,"track":"V1","frame":0});
+        s.execute("timeline.place", placed).unwrap();
+        let first = stamp(&mut s).unwrap();
+        assert_eq!(snapshot(&mut s).unwrap()["stamp"], json!(first));
+        s.set_playhead(s.sequence_rate().tick_of(10));
+        assert_eq!(stamp(&mut s).unwrap(), first);
+
+        let clip = s.active_sequence().unwrap().video_tracks[0].items[0].id;
+        s.state.selection.clear();
+        let unselected = stamp(&mut s).unwrap();
+        s.execute("timeline.select", json!({"clips":[clip.0]}))
+            .unwrap();
+        assert_ne!(stamp(&mut s).unwrap(), unselected);
+        let selected = stamp(&mut s).unwrap();
+        s.execute("edit.clear", json!({})).unwrap();
+        assert_ne!(stamp(&mut s).unwrap(), selected);
+    }
+
+    #[test]
+    fn snapshot_leaves_out_what_the_frontend_can_fill_in() {
+        let mut s = Session::default();
+        s.execute("file.newSequence", json!({"name":"Test","fps":30}))
+            .unwrap();
+        let v = snapshot(&mut s).unwrap();
+        let active = v["state"]["active_sequence"].as_str().unwrap();
+        assert!(v["project"]["items"][active]["kind"]["Sequence"]["video_tracks"].is_array());
+        // Nothing has been selected, so copying is one of the commands that say why they are off.
+        assert!(v["disabled"]["edit.copy"].is_string());
+        assert!(v["disabled"].get("file.import").is_none());
+        let specs = tauri::async_runtime::block_on(editor_commands());
+        assert!(
+            specs
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["id"] == "edit.copy" && c["params"] == "{}")
+        );
+    }
+
+    #[test]
     fn ui_payloads_edit_animate_mask_caption_and_mix() {
         let mut s = Session::default();
         s.execute(
@@ -660,17 +754,6 @@ pub async fn editor_query(
             })
             .await;
     }
-    if command == "trim.monitor" {
-        return editor
-            .call(|s| {
-                let mut v = s
-                    .execute("trim.monitor", json!({}))
-                    .map_err(|e| e.to_string())?;
-                v["revision"] = json!(s.revision);
-                Ok(lossless(v))
-            })
-            .await;
-    }
     if command == "mixer.meters" {
         return editor
             .call(|s| Ok(lossless(json!(s.previews.live.take_meters()))))
@@ -686,6 +769,7 @@ pub async fn editor_query(
             | "scopes.read"
             | "mixer.inspect"
             | "masks.list"
+            | "trim.monitor"
             | "multicam.inspect"
             | "source.inspect"
             | "audio.voiceover.settings"
