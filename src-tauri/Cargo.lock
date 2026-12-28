@@ -175,6 +175,7 @@ dependencies = [
  "filmcraft-audio-dsp",
  "filmcraft-engine",
  "filmcraft-frame",
+ "filmcraft-isobmff",
  "filmcraft-platform",
  "filmcraft-project",
  "image",

@@ -1,5 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { StreamTargetChunk } from "mediabunny";
+import type { IsobmffOutputFormatOptions, StreamTargetChunk } from "mediabunny";
+
+/** Every keyframe starts a fragment that is complete in itself and written in one piece, so a
+ * take that is cut off can be recovered up to its last second or two. The backend turns the file
+ * into a regular MP4 at the end (`regular_mp4.rs`). */
+export const RECORDING_FILE_FORMAT: IsobmffOutputFormatOptions = {
+  fastStart: "fragmented",
+  // Less than the time between two keyframes, which varies a little.
+  minimumFragmentDuration: 0.5,
+};
 
 /** Runs one disk step, repeating it until it works. */
 export type Attempt = <T>(step: () => Promise<T>) => Promise<T>;

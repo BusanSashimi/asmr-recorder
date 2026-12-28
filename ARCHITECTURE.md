@@ -24,11 +24,19 @@ Rust recording pipeline was deleted — see
    removed (see [ai-dev/doc/mp4-muxer-to-mediabunny-migration.md](ai-dev/doc/mp4-muxer-to-mediabunny-migration.md)).
 4. **Save** — the MP4 is written to disk while it is being recorded, so memory use does not grow
    with the length of the take. `recordingFileStream` (`frontend/src/lib/recording-file.ts`) sends
-   1 MiB pieces with their file position over a **raw-byte** Tauri IPC to a `.partial` file
+   the pieces with their file position over a **raw-byte** Tauri IPC to a `.partial` file
    (`src-tauri/src/recording_file.rs`), which gets its final name once the take is complete. If a
    write fails, the rest of the take waits in memory until the disk accepts it or the user presses
-   Retry Save. The MP4 index (`moov`) is at the end of the file, so a `.partial` left by a crash is
-   not playable.
+   Retry Save.
+5. **Recover** — until Stop the file is a fragmented MP4: every keyframe (one per second) starts a
+   fragment that is complete in itself and is written in one piece. At Stop, `regular_mp4.rs` adds
+   the index of a regular MP4 at the end and hides the fragments' headers in one `mdat` box, without
+   copying any picture or sound. A file that is cut off needs the same step: AVFoundation cannot
+   open a fragmented file without its end. When the app or its page ends during a take, the next
+   page start does the same for the `.partial` it finds (`recover_recordings`) and opens the take in
+   Editing Mode with a notice. What is lost is the last second or two. The file is locked while it
+   is being recorded, so a second copy of the app leaves it alone. A `.partial` that ended before
+   its first fragment is deleted; one that cannot be read stays where it is.
 
 If WebCodecs is unavailable the canvas falls back to `MediaRecorder` (WebM), which is kept in memory
 and saved in one piece by `save_media_recording`.
@@ -57,7 +65,8 @@ dialog opens a camera to learn the camera names.
 | ------------------------- | -------------- |
 | `screen_stream.rs`        | SCK screen frames → JPEG → frontend over a `Channel` (with ack backpressure) |
 | `jpeg_macos.rs`           | JPEG encoding of those frames with ImageIO (the `image` crate remains for resized frames and other platforms) |
-| `recording_file.rs`       | The MP4 being recorded: open, write at a position, finish, discard |
+| `recording_file.rs`       | The MP4 being recorded: open, write at a position, finish, discard, recover after a crash |
+| `regular_mp4.rs`          | Turns the fragmented MP4 of a take into a regular one in place |
 | `system_audio_stream.rs`  | SCK system / per-app audio → interleaved PCM over a `Channel` |
 | `screen.rs` / `system_audio.rs` | Capture config + cfg-gated platform selection (macOS → `screencapturekit`; non-macOS → `cpal`/`scrap` fallback stubs) |
 | `recording.rs`            | Device / running-app enumeration (`list_audio_apps`) |

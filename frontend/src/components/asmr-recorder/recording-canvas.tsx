@@ -1,7 +1,11 @@
 import { startFrameTicks } from "@/lib/frame-ticker";
 import { createMicrophoneSource, openMicrophone } from "@/lib/microphone";
 import { audioPacketSeconds, recordingTimestampUs } from "@/lib/recording-clock";
-import { recordingFileStream, type Attempt } from "@/lib/recording-file";
+import {
+  RECORDING_FILE_FORMAT,
+  recordingFileStream,
+  type Attempt,
+} from "@/lib/recording-file";
 import { ENCODE_WORKLET_CODE } from "@/lib/encode-worklet";
 import {
   useEffect,
@@ -108,8 +112,6 @@ const RECORDING_SCALE = 1 / 1;
 // roughly halves random-seek time in the editor compared with 3s, and lossless
 // trim cuts land within 1s of the drag point.
 const KEYFRAME_INTERVAL_SECONDS = 1;
-// Size of the pieces the MP4 is written to disk in: one every half second or so.
-const FILE_CHUNK_BYTES = 1024 * 1024;
 // How long a take goes on while the disk refuses its data. What cannot be written waits in
 // memory, so after this the take ends and Retry Save takes over.
 const WRITE_STALL_LIMIT_MS = 60_000;
@@ -1290,11 +1292,8 @@ export const RecordingCanvas = forwardRef<
         const hasAudio = audioEncoder !== null;
 
         const output = new mb.Output({
-          format: new mb.Mp4OutputFormat({ fastStart: false }),
-          target: new mb.StreamTarget(recordingFileStream(untilWritten), {
-            chunked: true,
-            chunkSize: FILE_CHUNK_BYTES,
-          }),
+          format: new mb.Mp4OutputFormat(RECORDING_FILE_FORMAT),
+          target: new mb.StreamTarget(recordingFileStream(untilWritten)),
         });
         const videoSource = new mb.EncodedVideoPacketSource("avc");
         output.addVideoTrack(videoSource);

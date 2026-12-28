@@ -9,6 +9,7 @@ mod editor_playback;
 
 mod recording;
 mod recording_file;
+mod regular_mp4;
 mod screen;
 mod latest_frame;
 #[cfg(target_os = "macos")]
@@ -27,8 +28,10 @@ use system_audio_stream::SystemAudioStreamState;
 /// Path for a new recording, named after the current time.
 fn recording_path(extension: &str) -> Result<PathBuf, String> {
     let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S_%f");
-    let filename = format!("recording_{}.{}", timestamp, extension);
+    Ok(recordings_dir()?.join(format!("recording_{}.{}", timestamp, extension)))
+}
 
+fn recordings_dir() -> Result<PathBuf, String> {
     // In debug/dev mode, save to test-results directory
     #[cfg(debug_assertions)]
     {
@@ -38,14 +41,13 @@ fn recording_path(extension: &str) -> Result<PathBuf, String> {
         std::fs::create_dir_all(&test_results_dir)
             .map_err(|e| format!("Failed to create test-results directory: {}", e))?;
 
-        Ok(test_results_dir.join(&filename))
+        Ok(test_results_dir)
     }
 
     // In release mode, save to user's videos directory
     #[cfg(not(debug_assertions))]
     {
-        let videos_dir = dirs::video_dir().ok_or("Could not find videos directory")?;
-        Ok(videos_dir.join(&filename))
+        dirs::video_dir().ok_or_else(|| "Could not find videos directory".to_string())
     }
 }
 
@@ -104,6 +106,13 @@ fn finish_recording_file(
 #[tauri::command(async)]
 fn discard_recording_file(file: tauri::State<'_, RecordingFile>) {
     file.discard();
+}
+
+/// Finish the takes that were cut off when the app or its page ended, and return their paths.
+#[tauri::command(async)]
+fn recover_recordings(file: tauri::State<'_, RecordingFile>) -> Result<Vec<PathBuf>, String> {
+    file.recover(&recordings_dir()?)
+        .map_err(|e| format!("Failed to look for interrupted recordings: {}", e))
 }
 
 /// Tauri command: Save media recording from frontend (WebM or MP4)
@@ -246,6 +255,7 @@ pub fn run() {
             write_recording_file,
             finish_recording_file,
             discard_recording_file,
+            recover_recordings,
             screen_stream::start_screen_stream,
             screen_stream::stop_screen_stream,
             screen_stream::ack_screen_frame,
