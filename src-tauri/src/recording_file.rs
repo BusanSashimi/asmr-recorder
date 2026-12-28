@@ -4,14 +4,15 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Error, Result, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
 use crate::regular_mp4::{complete_boxes, make_regular};
 
-/// The open `.partial` file and its path, if a take is in progress.
+/// The open `.partial` file, its path and the time of the last write, if a take is in progress.
 #[derive(Default)]
-pub struct RecordingFile(Mutex<Option<(File, PathBuf)>>);
+pub struct RecordingFile(Mutex<Option<(File, PathBuf, Instant)>>);
 
 impl RecordingFile {
     /// Start a new file, discarding any take that was never finished.
@@ -24,14 +25,15 @@ impl RecordingFile {
             .open(&partial)?;
         // Tells another copy of the app that this take is not a left-over. The lock ends with the app.
         let _ = file.try_lock();
-        *self.0.lock() = Some((file, partial));
+        *self.0.lock() = Some((file, partial, Instant::now()));
         Ok(())
     }
 
     /// The muxer goes back to fill in sizes, so every write carries its position.
     pub fn write(&self, position: u64, bytes: &[u8]) -> Result<()> {
         let mut open = self.0.lock();
-        let (file, _) = open.as_mut().ok_or_else(not_open)?;
+        let (file, _, written) = open.as_mut().ok_or_else(not_open)?;
+        *written = Instant::now();
         file.seek(SeekFrom::Start(position))?;
         file.write_all(bytes)
     }
@@ -39,7 +41,7 @@ impl RecordingFile {
     /// Move the finished take to `path`. On error it stays open, so this can be retried.
     pub fn finish(&self, path: &Path) -> Result<()> {
         let mut open = self.0.lock();
-        let (file, partial) = open.as_ref().ok_or_else(not_open)?;
+        let (file, partial, _) = open.as_ref().ok_or_else(not_open)?;
         finish(file, partial, path)?;
         *open = None;
         Ok(())
@@ -66,8 +68,16 @@ impl RecordingFile {
         Ok(recovered.collect())
     }
 
+    /// Whether the page is recording a take. It writes every second, also when the disk refuses, so
+    /// after 10 s without a write it has crashed or the take is over.
+    pub fn is_recording(&self) -> bool {
+        let open = self.0.lock();
+        open.as_ref()
+            .is_some_and(|(_, _, written)| written.elapsed() < Duration::from_secs(10))
+    }
+
     pub fn discard(&self) {
-        if let Some((_, partial)) = self.0.lock().take() {
+        if let Some((_, partial, _)) = self.0.lock().take() {
             let _ = fs::remove_file(partial);
         }
     }
@@ -144,6 +154,22 @@ mod tests {
         assert!(take.finish(&dir.join("missing/take.mp4")).is_err());
         take.finish(&dir.join("take.mp4")).unwrap();
         assert_eq!(fs::read(dir.join("take.mp4")).unwrap(), b"take");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn is_recording_while_the_page_writes() {
+        let dir = folder("recording");
+        let take = RecordingFile::default();
+        assert!(!take.is_recording());
+        take.open(dir.join("take.partial")).unwrap();
+        assert!(take.is_recording());
+        take.0.lock().as_mut().unwrap().2 -= Duration::from_secs(10);
+        assert!(!take.is_recording());
+        take.write(0, b"take").unwrap();
+        assert!(take.is_recording());
+        take.finish(&dir.join("take.mp4")).unwrap();
+        assert!(!take.is_recording());
         fs::remove_dir_all(dir).unwrap();
     }
 

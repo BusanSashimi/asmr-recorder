@@ -168,6 +168,43 @@ fn save_media_recording(request: tauri::ipc::Request<'_>) -> Result<String, Stri
     Ok(path_str)
 }
 
+/// Quit from the Dock, from another app and at log-out does not go through the menu: AppKit asks the
+/// app delegate, and tao's has no answer, which counts as yes. During a take, say no and let the page
+/// tell the user why, as for Cmd-Q. Otherwise these still end the app at once, so that it never holds
+/// up a log-out for nothing.
+#[cfg(target_os = "macos")]
+fn guard_quit_while_recording(app: &tauri::AppHandle) {
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, Imp, Sel};
+    use objc2::{class, ffi, msg_send, sel};
+    static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+    /// Returns an `NSApplicationTerminateReply`.
+    extern "C-unwind" fn should_terminate(_: *mut AnyObject, _: Sel, _: *mut AnyObject) -> usize {
+        match APP.get() {
+            Some(app) if app.state::<RecordingFile>().is_recording() => {
+                let _ = app.emit("editor-close-requested", ());
+                0 // NSTerminateCancel
+            }
+            _ => 1, // NSTerminateNow
+        }
+    }
+    let _ = APP.set(app.clone());
+    unsafe {
+        let ns_app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+        let delegate: Option<Retained<AnyObject>> = msg_send![&ns_app, delegate];
+        if let Some(delegate) = delegate {
+            let method: extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize =
+                should_terminate;
+            ffi::class_addMethod(
+                std::ptr::from_ref(delegate.class()).cast_mut(),
+                sel!(applicationShouldTerminate:),
+                std::mem::transmute::<_, Imp>(method),
+                c"Q@:@".as_ptr(),
+            );
+        }
+    }
+}
+
 /// Keep the page at full speed while its window is covered, minimised or on another Space.
 /// Otherwise App Nap slows it after about 30 s, and a recording drops from 30 to 10 fps and
 /// loses sound. Only this private WebKit setting prevents it; without it nothing else changes.
@@ -203,6 +240,7 @@ pub fn run() {
                 if let Some(window) = app.get_webview_window("main") {
                     keep_running_when_hidden(&window)?;
                 }
+                guard_quit_while_recording(app.handle());
                 // AppKit's predefined Quit calls terminate: directly, bypassing
                 // Tauri ExitRequested. Route Cmd-Q through the document guard.
                 use tauri::menu::{Menu, MenuItem, MenuItemKind};
