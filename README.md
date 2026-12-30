@@ -53,6 +53,10 @@ ScreenCaptureKit uses Swift interop, so the dynamic linker must see the Swift ru
 automatically — always launch via `npm run tauri dev` / `npm run tauri build` (or `./dev.sh`),
 never a bare `tauri`, or the `screencapturekit` bindings fail to load.
 
+Local builds are named `asmr-recorder-dev` and use the bundle id `com.asmrrecorder.dev`, so they have
+their own macOS permissions, settings and editor data next to an installed release. Only CI builds the
+published `com.asmrrecorder.app`; `CI=true npm run tauri build` does the same locally.
+
 For screen/audio permission testing, run the packaged `.app` from a certificate-signed debug build:
 
 ```bash
