@@ -26,6 +26,7 @@ import type { Update } from "@/lib/updater";
 import { spring } from "@/lib/motion";
 import { EditorProvider } from "@/contexts/editor-context";
 import { useEditor } from "@/contexts/editor-state";
+import type { NativeSnapshot } from "@/types/editor";
 import { SegmentedControl } from "./ui/segmented-control";
 import { Button } from "./ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
@@ -76,7 +77,7 @@ function ASMRRecorderContent() {
     sectionState,
   } = useRecordingContext();
   const editor = useEditor();
-  const { importTake, saveProject } = editor;
+  const { importTake, refresh, saveProject } = editor;
   const [closing, setClosing] = useState(false);
   // Whether the unsaved-project question is about the restart that finishes an update rather
   // than about closing the window.
@@ -234,14 +235,15 @@ function ASMRRecorderContent() {
     [saveProject],
   );
   // Closing the window and restarting for an update end the same work, so both pass these checks.
-  const requestClose = useEffectEvent((restart: boolean) => {
+  // `project` is asked for right before: in Recording Mode `editor.snapshot` can be out of date.
+  const requestClose = useEffectEvent((restart: boolean, project: NativeSnapshot | null) => {
     if (
       status.isRecording ||
       isExternalRecording ||
       isPreparingCapture ||
       isSaving ||
       saveFailure?.retryable ||
-      editor.snapshot?.voiceover
+      project?.voiceover
     ) {
       toast({
         title: "Finish your recording first",
@@ -251,7 +253,7 @@ function ASMRRecorderContent() {
       });
       return;
     }
-    if (editor.snapshot?.jobs.some((j) => !j.finished)) {
+    if (project?.jobs.some((j) => !j.finished)) {
       toast({
         title: "An export is running",
         description: restart
@@ -260,7 +262,7 @@ function ASMRRecorderContent() {
       });
       return;
     }
-    if (editor.snapshot?.dirty) {
+    if (project?.dirty) {
       setRestarting(restart);
       setClosing(true);
     } else void finishClose(false, restart);
@@ -269,12 +271,16 @@ function ASMRRecorderContent() {
     if (!isTauri()) return;
     let disposed = false;
     let cleanup: (() => void) | undefined;
+    const close = () => refresh().then((now) => requestClose(false, now));
     void Promise.all([
       getCurrentWindow().onCloseRequested((e) => {
         e.preventDefault();
-        requestClose(false);
+        void close();
       }),
-      listen("editor-close-requested", () => requestClose(false)),
+      listen("editor-close-requested", async () => {
+        await close();
+        await invoke("editor_close_answered");
+      }),
     ]).then((fns) => {
       const fn = () => fns.forEach((f) => f());
       if (disposed) fn();
@@ -284,7 +290,7 @@ function ASMRRecorderContent() {
       disposed = true;
       cleanup?.();
     };
-  }, []);
+  }, [refresh]);
 
   const [inspectorOpen, setInspectorOpen] =
     useState<boolean>(readInspectorOpen);
@@ -363,8 +369,9 @@ function ASMRRecorderContent() {
   // was in progress when Update was pressed. If something is, Restart to Update stays in the
   // toolbar.
   useEffect(() => {
-    if (restartRequests > 0) requestClose(true);
-  }, [restartRequests]);
+    if (restartRequests > 0)
+      void refresh().then((now) => requestClose(true, now));
+  }, [restartRequests, refresh]);
 
   const handleCheckUpdate = useCallback(async () => {
     const update = await checkForUpdate();

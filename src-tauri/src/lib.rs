@@ -169,24 +169,36 @@ fn save_media_recording(request: tauri::ipc::Request<'_>) -> Result<String, Stri
 }
 
 /// Quit from the Dock, from another app and at log-out does not go through the menu: AppKit asks the
-/// app delegate, and tao's has no answer, which counts as yes. During a take, say no and let the page
-/// tell the user why, as for Cmd-Q. Otherwise these still end the app at once, so that it never holds
-/// up a log-out for nothing.
+/// app delegate, and tao's has no answer, which counts as yes. During a take or with unfinished work in
+/// the editor, say no and let the page tell the user why, as for Cmd-Q. Otherwise these still end the
+/// app at once, so that it never holds up a log-out for nothing.
 #[cfg(target_os = "macos")]
-fn guard_quit_while_recording(app: &tauri::AppHandle) {
+fn guard_quit(app: &tauri::AppHandle) {
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, Imp, Sel};
     use objc2::{class, ffi, msg_send, sel};
     static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
     /// Returns an `NSApplicationTerminateReply`.
     extern "C-unwind" fn should_terminate(_: *mut AnyObject, _: Sel, _: *mut AnyObject) -> usize {
-        match APP.get() {
-            Some(app) if app.state::<RecordingFile>().is_recording() => {
-                let _ = app.emit("editor-close-requested", ());
-                0 // NSTerminateCancel
+        let Some(app) = APP.get() else {
+            return 1; // NSTerminateNow
+        };
+        if !app.state::<RecordingFile>().is_recording() {
+            if !app.state::<editor::Editor>().ask_before_quit(is_log_out()) {
+                return 1;
             }
-            _ => 1, // NSTerminateNow
+            // The app is often not in front here. A take is left alone: it may show this screen.
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+            }
+            unsafe {
+                let ns_app: Retained<AnyObject> =
+                    msg_send![class!(NSApplication), sharedApplication];
+                let _: () = msg_send![&ns_app, activateIgnoringOtherApps: true];
+            }
         }
+        let _ = app.emit("editor-close-requested", ());
+        0 // NSTerminateCancel
     }
     let _ = APP.set(app.clone());
     unsafe {
@@ -203,6 +215,25 @@ fn guard_quit_while_recording(app: &tauri::AppHandle) {
             );
         }
     }
+}
+
+/// Whether the quit request being handled comes from a log-out, restart or shutdown.
+#[cfg(target_os = "macos")]
+fn is_log_out() -> bool {
+    use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
+    let reason = || -> Option<u32> {
+        unsafe {
+            let manager: Retained<AnyObject> =
+                msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
+            let event: Option<Retained<AnyObject>> = msg_send![&manager, currentAppleEvent];
+            let keyword = u32::from_be_bytes(*b"why?"); // kAEQuitReason
+            let why: Option<Retained<AnyObject>> =
+                msg_send![&event?, attributeDescriptorForKeyword: keyword];
+            Some(msg_send![&why?, typeCodeValue])
+        }
+    };
+    // kAEReallyLogOut, kAERestart, kAEShutDown
+    reason().is_some_and(|why| matches!(&why.to_be_bytes(), b"rlgo" | b"rest" | b"shut"))
 }
 
 /// Keep the page at full speed while its window is covered, minimised or on another Space.
@@ -270,7 +301,7 @@ pub fn run() {
                     keep_running_when_hidden(&window)?;
                     remember_window_frame(&window)?;
                 }
-                guard_quit_while_recording(app.handle());
+                guard_quit(app.handle());
                 // AppKit's predefined Quit calls terminate: directly, bypassing
                 // Tauri ExitRequested. Route Cmd-Q through the document guard.
                 use tauri::menu::{Menu, MenuItem, MenuItemKind};
@@ -309,6 +340,7 @@ pub fn run() {
             editor::editor_frame,
             editor::editor_waveform,
             editor::editor_transport,
+            editor::editor_close_answered,
             editor::editor_shutdown,
             editor::editor_query,
             editor::editor_commands,

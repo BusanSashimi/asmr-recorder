@@ -41,7 +41,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
   const refresh = useCallback(async () => {
     if (!isTauri()) {
       setError("Open ASMR Recorder in the desktop app to edit media.");
-      return;
+      return null;
     }
     try {
       await queue.current.catch(() => {});
@@ -52,6 +52,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
     } catch (e) {
       setError(String(e));
     }
+    return snapshotRef.current;
   }, [update]);
   useEffect(() => {
     void refresh();
