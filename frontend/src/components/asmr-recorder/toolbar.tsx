@@ -31,6 +31,7 @@ import { errorMessage } from "@/lib/error-message";
 import type { Update } from "@/lib/updater";
 
 interface ToolbarProps {
+  isActive: boolean;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
   pendingUpdate: Update | null;
@@ -44,6 +45,7 @@ interface ToolbarProps {
 }
 
 export function Toolbar({
+  isActive,
   inspectorOpen,
   onToggleInspector,
   pendingUpdate,
@@ -55,6 +57,7 @@ export function Toolbar({
   onOpenMedia,
 }: ToolbarProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const recordButtonRef = useRef<HTMLButtonElement>(null);
 
   const {
     status,
@@ -132,6 +135,19 @@ export function Toolbar({
     }
   };
 
+  // ⌘R presses the Record button, so it does nothing while the button is disabled or behind a
+  // dialog. In Editing Mode it belongs to the editor.
+  useEffect(() => {
+    if (!isActive) return;
+    const handler = (e: KeyboardEvent) => {
+      if (e.code !== "KeyR" || !e.metaKey || e.shiftKey || e.altKey || e.ctrlKey) return;
+      e.preventDefault();
+      if (!e.repeat && !document.querySelector('[role="dialog"]')) recordButtonRef.current?.click();
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [isActive]);
+
   const handleShowInFinder = () => {
     const path = status.outputPath;
     if (path) {
@@ -157,6 +173,11 @@ export function Toolbar({
     (s) => s.source !== null,
   ).length;
 
+  const recordDisabled =
+    !hasContent ||
+    isSaving ||
+    isPreparingCapture ||
+    (isApplyingUpdate && !isRecording);
   const recordHint = !hasContent
     ? "Add a source to start recording"
     : isRecording
@@ -181,16 +202,12 @@ export function Toolbar({
           {/* span so the tooltip still fires on a disabled button */}
           <span className="inline-flex">
             <Button
+              ref={recordButtonRef}
               variant="record"
               size="default"
               className="rounded-full gap-1.5 tabular-nums"
               onClick={handleRecord}
-              disabled={
-                !hasContent ||
-                isSaving ||
-                isPreparingCapture ||
-                (isApplyingUpdate && !isRecording)
-              }
+              disabled={recordDisabled}
               aria-label={recordHint}
             >
               {isRecording ? (
@@ -214,7 +231,10 @@ export function Toolbar({
             </Button>
           </span>
         </TooltipTrigger>
-        <TooltipContent>{recordHint}</TooltipContent>
+        <TooltipContent>
+          {recordHint}
+          {!recordDisabled && " (⌘R)"}
+        </TooltipContent>
       </Tooltip>
 
       {/* 2. Status chips + recording meters */}
