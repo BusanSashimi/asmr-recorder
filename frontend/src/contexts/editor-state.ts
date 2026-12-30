@@ -1,13 +1,19 @@
 import { createContext, useContext, useSyncExternalStore } from "react";
 import type { ProgramTransport } from "@/lib/editor-transport";
-import type { EditorSnapshot, EffectDefinition, Params } from "@/types/editor";
+import type {
+  EditorSnapshot,
+  EffectDefinition,
+  NativeSnapshot,
+  Params,
+} from "@/types/editor";
 interface EditorContextValue {
   snapshot: EditorSnapshot | null;
   effects: EffectDefinition[];
   error: string | null;
   busy: boolean;
   query: (command: string, params?: Params) => Promise<unknown>;
-  refresh: () => Promise<void>;
+  /** The latest state. Only Editing Mode follows it by itself. */
+  refresh: () => Promise<NativeSnapshot | null>;
   execute: (command: string, params?: Params) => Promise<unknown>;
   importFiles: () => Promise<void>;
   importTake: (path: string) => Promise<void>;

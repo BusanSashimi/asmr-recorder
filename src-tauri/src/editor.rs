@@ -1,10 +1,15 @@
 //! ASMR's native host for the pinned FilmCraft engine. Project mutations have one owner.
 use filmcraft_engine::{FsServices, Session, autosave::AutosaveConfig};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    sync::{Arc, mpsc},
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
 
@@ -13,13 +18,22 @@ pub struct Editor {
     tx: mpsc::SyncSender<Work>,
     frames: Arc<tokio::sync::Semaphore>,
     waves: Arc<tokio::sync::Semaphore>,
-    pub closing: std::sync::atomic::AtomicBool,
+    pub closing: AtomicBool,
+    /// A voice-over is being recorded or a job runs. The worker keeps this and `unsaved` up to date,
+    /// so that the main thread can look without waiting for it.
+    busy: Arc<AtomicBool>,
+    unsaved: Arc<AtomicBool>,
+    /// When the page was asked to close, until it answers.
+    asked: Mutex<Option<Instant>>,
 }
 
 impl Editor {
     pub fn start(data_dir: PathBuf) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel::<Work>(32);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let busy = Arc::new(AtomicBool::new(false));
+        let unsaved = Arc::new(AtomicBool::new(false));
+        let (busy_now, unsaved_now) = (busy.clone(), unsaved.clone());
         std::thread::Builder::new()
             .name("editor-session".into())
             .spawn(move || {
@@ -48,6 +62,11 @@ impl Editor {
                     playback.tick(&mut session);
                     session.pump_jobs(Duration::from_millis(3));
                     session.drain_events();
+                    busy_now.store(
+                        session.voiceover.recording() || job_running(&session),
+                        Ordering::Relaxed,
+                    );
+                    unsaved_now.store(session.is_dirty(), Ordering::Relaxed);
                 }
                 playback.stop();
                 session.shutdown();
@@ -58,8 +77,24 @@ impl Editor {
             tx,
             frames: Arc::new(tokio::sync::Semaphore::new(2)),
             waves: Arc::new(tokio::sync::Semaphore::new(2)),
-            closing: std::sync::atomic::AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            busy,
+            unsaved,
+            asked: Mutex::new(None),
         })
+    }
+
+    /// Whether a request to quit has to wait for the page to ask the user. A voice-over and an
+    /// export would be lost. An unsaved project is in the recovery journal, so it does not hold up
+    /// a log-out. A page that has not answered the last request cannot ask: it, or the editor, hangs.
+    pub fn ask_before_quit(&self, log_out: bool) -> bool {
+        let unfinished =
+            self.busy.load(Ordering::Relaxed) || (!log_out && self.unsaved.load(Ordering::Relaxed));
+        if !unfinished || self.closing.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut asked = self.asked.lock();
+        asked.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(3)
     }
 
     async fn call<T: Send + 'static>(
@@ -526,6 +561,47 @@ mod tests {
     }
 
     #[test]
+    fn a_quit_waits_for_unfinished_work_as_long_as_the_page_can_ask() {
+        let dir = std::env::temp_dir().join(format!("asmr-quit-{}", std::process::id()));
+        let editor = Editor::start(dir.clone()).unwrap();
+        let run = |id: &'static str, params: Value| {
+            let done = editor.call(move |s| {
+                s.voiceover.input = Some(Box::new(
+                    filmcraft_engine::voiceover::SyntheticInput::clicks(),
+                ));
+                s.execute(id, params).map_err(|e| e.to_string())
+            });
+            tauri::async_runtime::block_on(done).unwrap();
+            // The worker looks at the session after the work, and again every 50 ms.
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        assert!(!editor.ask_before_quit(false));
+
+        // An unsaved project does not hold up a log-out.
+        run("file.newSequence", json!({"name":"Test","fps":30}));
+        assert!(editor.ask_before_quit(false));
+        assert!(!editor.ask_before_quit(true));
+        // A voice-over does.
+        run("audio.voiceover.start", json!({}));
+        assert!(editor.ask_before_quit(true));
+        run("audio.voiceover.stop", json!({"discard":true}));
+        assert!(!editor.ask_before_quit(true));
+
+        // The page has not answered for a while: it has crashed. Once it answers it is asked again.
+        *editor.asked.lock() = Some(Instant::now() - Duration::from_secs(4));
+        assert!(!editor.ask_before_quit(false));
+        *editor.asked.lock() = None;
+        assert!(editor.ask_before_quit(false));
+
+        // The user has chosen to close.
+        editor.closing.store(true, Ordering::SeqCst);
+        assert!(!editor.ask_before_quit(false));
+        drop(editor);
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn stamp_follows_what_the_editor_shows_but_not_the_playhead() {
         let mut s = Session::default();
         s.execute("file.newSequence", json!({"name":"Test","fps":30}))
@@ -678,6 +754,18 @@ mod tests {
     }
 }
 
+fn job_running(s: &Session) -> bool {
+    s.jobs
+        .iter()
+        .any(|j| !j.progress.finished.load(Ordering::Relaxed))
+}
+
+/// The page has shown its answer to a request to close.
+#[tauri::command]
+pub fn editor_close_answered(editor: tauri::State<'_, Editor>) {
+    *editor.asked.lock() = None;
+}
+
 #[tauri::command]
 pub async fn editor_shutdown(editor: tauri::State<'_, Editor>) -> Result<(), String> {
     editor
@@ -685,11 +773,7 @@ pub async fn editor_shutdown(editor: tauri::State<'_, Editor>) -> Result<(), Str
             if s.voiceover.recording() {
                 return Err("Stop and save the voice-over take first.".into());
             }
-            if s.jobs.iter().any(|j| {
-                !j.progress
-                    .finished
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            }) {
+            if job_running(s) {
                 return Err("Finish or cancel running jobs first.".into());
             }
             p.pause(s)?;
@@ -697,9 +781,7 @@ pub async fn editor_shutdown(editor: tauri::State<'_, Editor>) -> Result<(), Str
             Ok(())
         })
         .await?;
-    editor
-        .closing
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    editor.closing.store(true, Ordering::SeqCst);
     Ok(())
 }
 
