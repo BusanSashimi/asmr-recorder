@@ -222,6 +222,35 @@ fn keep_running_when_hidden(window: &tauri::WebviewWindow) -> tauri::Result<()> 
     })
 }
 
+/// AppKit saves the window's size and position whenever they change. Open the window as it was last.
+/// AppKit alone would open it on the screen in use and shrink it to fit there, so that is left for
+/// when its title bar would be on no screen.
+#[cfg(target_os = "macos")]
+fn remember_window_frame(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSScreen, NSWindow};
+    use objc2_foundation::{NSPoint, NSPointInRect, NSRectFromString, NSUserDefaults, ns_string};
+    let main_thread = MainThreadMarker::new().expect("setup runs on the main thread");
+    let ns_window = unsafe { &*window.ns_window()?.cast::<NSWindow>() };
+    let saved = NSUserDefaults::standardUserDefaults()
+        .stringForKey(ns_string!("NSWindow Frame main"))
+        .map(|frame| NSRectFromString(&frame));
+    ns_window.setFrameAutosaveName(ns_string!("main"));
+    if let Some(frame) = saved {
+        let title_bar = NSPoint::new(
+            frame.origin.x + frame.size.width / 2.0,
+            frame.origin.y + frame.size.height - 1.0,
+        );
+        if NSScreen::screens(main_thread)
+            .iter()
+            .any(|screen| NSPointInRect(title_bar, screen.frame()))
+        {
+            ns_window.setFrame_display(frame, false);
+        }
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let screen_stream_state = Arc::new(ScreenStreamState::default());
@@ -239,6 +268,7 @@ pub fn run() {
             {
                 if let Some(window) = app.get_webview_window("main") {
                     keep_running_when_hidden(&window)?;
+                    remember_window_frame(&window)?;
                 }
                 guard_quit_while_recording(app.handle());
                 // AppKit's predefined Quit calls terminate: directly, bypassing

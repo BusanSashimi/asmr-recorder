@@ -57,6 +57,9 @@ dirs = "5.0"
 screencapturekit = { version = "1.5.4", features = ["async", "macos_14_0"] }
 # WebKit setting without a public API (keep_running_when_hidden in lib.rs)
 objc2 = "0.6"
+# The window's saved frame (remember_window_frame in lib.rs)
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSResponder", "NSScreen", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString", "NSUserDefaults"] }
 # ImageIO JPEG encoding of captured frames (jpeg_macos.rs)
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFData", "CFDictionary", "CFNumber", "CFString"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGColorSpace", "CGDataProvider", "CGImage"] }

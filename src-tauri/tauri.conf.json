@@ -14,12 +14,13 @@
       {
         "title": "ASMR Recorder",
         "label": "main",
-        "width": 800,
-        "height": 600,
+        "width": 1280,
+        "height": 800,
         "minWidth": 800,
         "minHeight": 600,
         "visible": true,
-        "center": true
+        "center": true,
+        "preventOverflow": true
       }
     ],
     "security": {
