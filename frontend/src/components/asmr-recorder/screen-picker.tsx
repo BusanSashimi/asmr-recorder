@@ -32,7 +32,7 @@ export function ScreenPicker({ onClose, onConfirm }: ScreenPickerProps) {
   const issue = (error: PreviewError) => (
     <div className="rounded-lg border border-border bg-fill/40 p-3 text-callout" role="status">
       <p>{error.kind === "permissionDenied"
-        ? "Allow ASMR Recorder in System Settings → Privacy & Security → Screen & System Audio Recording. macOS may require Quit & Reopen before access takes effect."
+        ? "Allow ASMR Recorder in System Settings → Privacy & Security → Screen & System Audio Recording. If it is already on, remove it with − and add it again with +. macOS may require Quit & Reopen before access takes effect."
         : error.message}</p>
       {error.kind === "permissionDenied" && (
         <div className="mt-2 flex gap-2">

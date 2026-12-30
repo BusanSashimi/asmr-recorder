@@ -5,6 +5,11 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 const args = process.argv.slice(2);
+// Local builds get their own bundle id and name. With the published id, macOS mixes up their
+// signature with the installed app's and refuses it screen recording. CI builds the published app.
+if (!process.env.CI && ["dev", "build", "bundle"].includes(args[0])) {
+  args.splice(1, 0, "--config", '{"identifier":"com.asmrrecorder.dev","productName":"asmr-recorder-dev"}');
+}
 const env = { ...process.env };
 env.PATH = `${homedir()}/.cargo/bin:${env.PATH ?? ""}`;
 if (process.platform === "darwin") {

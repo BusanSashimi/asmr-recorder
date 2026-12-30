@@ -33,7 +33,7 @@ export function systemAudioIssue(error: string): AudioIssue {
   if (/shareable content|declined|not authorized|permission/i.test(error))
     return {
       message:
-        "Allow ASMR Recorder in System Settings → Privacy & Security → Screen & System Audio Recording. macOS may require Quit & Reopen before access takes effect.",
+        "Allow ASMR Recorder in System Settings → Privacy & Security → Screen & System Audio Recording. If it is already on, remove it with − and add it again with +. macOS may require Quit & Reopen before access takes effect.",
       settings: "screen-recording",
     };
   return { message: "System audio could not be captured." };
