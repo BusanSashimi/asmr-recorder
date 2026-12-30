@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { useState, useEffect, useEffectEvent, useRef, useCallback, useMemo } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Volume2,
@@ -36,6 +36,8 @@ import {
   listDisplays,
   type DisplayInfo,
 } from "@/lib/native-screen";
+import { sameDisplayGeometry } from "@/lib/screen-picker";
+import { loadSavedSources, saveSource, trackRestore, type SavedSource } from "@/lib/saved-sources";
 import { isTauri, type Channel } from "@tauri-apps/api/core";
 import type { ScreenRegion } from "@/types/recording";
 import { errorMessage } from "@/lib/error-message";
@@ -406,9 +408,7 @@ export function Preview({ isRecording = false, isActive = true }: PreviewProps) 
     });
   }, [selectedSection]);
 
-  const confirmNativeScreen = useCallback(async (display: DisplayInfo, region: ScreenRegion) => {
-    if (screenPickerSection === null) return;
-    const index = screenPickerSection;
+  const startScreen = useCallback(async (index: number, display: DisplayInfo, region: ScreenRegion) => {
     pendingNativeStarts.current.add(index);
     try {
       const channel = await startNativeScreenStream(index, bitmap => drawNativeFrame(index, bitmap), {
@@ -428,7 +428,13 @@ export function Preview({ isRecording = false, isActive = true }: PreviewProps) 
     } finally {
       pendingNativeStarts.current.delete(index);
     }
-  }, [screenPickerSection, externalConfig.frameRate, externalConfig.outputWidth, setSectionSource, setSectionStream, stopCanvasRendering, drawNativeFrame]);
+  }, [externalConfig.frameRate, externalConfig.outputWidth, setSectionSource, setSectionStream, stopCanvasRendering, drawNativeFrame]);
+
+  const confirmNativeScreen = useCallback(async (display: DisplayInfo, region: ScreenRegion) => {
+    if (screenPickerSection === null) return;
+    await startScreen(screenPickerSection, display, region);
+    saveSource(screenPickerSection, { source: "screen", display, region });
+  }, [screenPickerSection, startScreen]);
 
   useEffect(() => {
     if (!isActive || sourcesLocked) {
@@ -572,14 +578,15 @@ export function Preview({ isRecording = false, isActive = true }: PreviewProps) 
     setShowRegionSelector(false);
   }, [pendingStream]);
 
-  const handleCameraSelect = (
+  const attachCamera = (
+    index: number,
     deviceId: string,
     deviceName: string,
     stream: MediaStream
   ) => {
     // If this section was a native screen stream, tear it down first so it
     // doesn't keep running and masking the camera in the composite.
-    stopNativeStreamForSection(selectedSection);
+    stopNativeStreamForSection(index);
 
     // Hidden video element for the recording canvas (mirrors the screen path).
     const sourceVideo = document.createElement("video");
@@ -587,26 +594,69 @@ export function Preview({ isRecording = false, isActive = true }: PreviewProps) 
     sourceVideo.autoplay = true;
     sourceVideo.muted = true;
     sourceVideo.playsInline = true;
-    sourceVideos.current[selectedSection] = sourceVideo;
+    sourceVideos.current[index] = sourceVideo;
 
     // Handle stream ending
     stream.getVideoTracks()[0].onended = () => {
-      sourceVideos.current[selectedSection] = null;
-      clearSection(selectedSection);
+      sourceVideos.current[index] = null;
+      clearSection(index);
       toast({
         title: "Camera disconnected",
-        description: `Section ${selectedSection + 1} cleared`,
+        description: `Section ${index + 1} cleared`,
       });
     };
 
-    setSectionSource(selectedSection, "camera", deviceId, deviceName);
-    setSectionStream(selectedSection, stream);
+    setSectionSource(index, "camera", deviceId, deviceName);
+    setSectionStream(index, stream);
+  };
+
+  const handleCameraSelect = (
+    deviceId: string,
+    deviceName: string,
+    stream: MediaStream
+  ) => {
+    attachCamera(selectedSection, deviceId, deviceName, stream);
+    saveSource(selectedSection, { source: "camera", deviceId, deviceName });
 
     toast({
       title: "Camera connected",
       description: `${deviceName} assigned to section ${selectedSection + 1}`,
     });
   };
+
+  // Asked again when the source is open: the user can have filled or emptied the section meanwhile.
+  const isMissing = useEffectEvent((index: number) =>
+    !isRecording && sectionState.sections[index].source === null && index in loadSavedSources());
+  const restoreSource = useEffectEvent(async (index: number, saved: SavedSource, current: () => boolean) => {
+    if (saved.source === "screen") {
+      const display = (await listDisplays()).find(d => sameDisplayGeometry(d, saved.display));
+      if (display && current() && isMissing(index)) await startScreen(index, display, saved.region);
+      return;
+    }
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { deviceId: { exact: saved.deviceId } },
+      audio: false,
+    });
+    if (!current() || !isMissing(index)) {
+      stream.getTracks().forEach(track => track.stop());
+      return;
+    }
+    attachCamera(index, saved.deviceId, saved.deviceName, stream);
+    // A take that waits for the camera starts with its picture.
+    await sourceVideos.current[index]?.play();
+  });
+  // Open the last used sources again in the empty sections of the layout. One that is not
+  // there now is left out and stays saved for the next time.
+  useEffect(() => {
+    if (!isActive) return;
+    let active = true;
+    const saved = loadSavedSources();
+    const sections = new Set(computeSlots(externalConfig.layout).map(slot => slot.section));
+    trackRestore(Promise.all([...sections].filter(isMissing).map(index =>
+      restoreSource(index, saved[index], () => active)
+        .catch(error => console.warn(`[Preview] Source of section ${index + 1} not opened again:`, error)))));
+    return () => { active = false; };
+  }, [isActive, externalConfig.layout]);
 
   const handleClearSection = (index: number) => {
     if (sourcesLocked) return;
@@ -620,6 +670,7 @@ export function Preview({ isRecording = false, isActive = true }: PreviewProps) 
     stopNativeStreamForSection(index);
 
     clearSection(index);
+    saveSource(index, null);
     toast({
       title: "Section cleared",
       description: `Section ${index + 1} has been cleared`,

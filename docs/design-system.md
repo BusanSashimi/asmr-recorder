@@ -1,7 +1,7 @@
 # ASMR Recorder — Design System
 
 Source of truth for the app's UI. Derived from `.claude/skills/apple-design.md` (cited as §N).
-Platform: Tauri v2 on macOS 14+ (WKWebView ≈ Safari 17). Default window 800×600 (≈572px usable under the native title bar); this is also the minimum window size.
+Platform: Tauri v2 on macOS 14+ (WKWebView ≈ Safari 17). Default window 1280×800, minimum 800×600 (≈572px usable under the native title bar). The app opens with the size and position it had last.
 
 ## 0. Principles for this app
 
@@ -169,7 +169,7 @@ The modal Settings dialog becomes a persistent, collapsible **Inspector** on the
 
 ### Toolbar (44px, `bg-surface border-b`)
 Left → right:
-1. **Record/Stop** — the hero: capsule `variant="record"` h-7 px-3, `Circle` filled icon + "Record"; while recording it becomes **Stop** (`Square` icon) followed by the live duration in `tabular-nums` and a pulsing red dot. Disabled (with tooltip "Add a source to start recording") when the current layout has no content. While reconciling native capture settings before recording, show "Preparing…" and disable the button and inspector settings until preparation finishes.
+1. **Record/Stop** — the hero: capsule `variant="record"` h-7 px-3, `Circle` filled icon + "Record"; while recording it becomes **Stop** (`Square` icon) followed by the live duration in `tabular-nums` and a pulsing red dot. Disabled (with tooltip "Add a source to start recording") when the current layout has no content. ⌘R presses it in Recording Mode; the tooltip shows the shortcut. While reconciling native capture settings before recording, show "Preparing…" and disable the button and inspector settings until preparation finishes.
 2. **Status chips** (what Record will capture): section count, mic, system audio — `bg-fill rounded-md h-6 px-1.5 text-caption text-muted-foreground`, icon + count, each with tooltip; `AnimatePresence`. While recording, the existing per-source StereoMeters render here (same condition as today).
 3. flex spacer.
 4. File actions, icon+label `ghost` size sm: **Open…** (`FolderOpen`), **Show in Finder** (`FolderSearch`, was "Export" — it reveals the saved file, §16 direct labels). Labels collapse to icon-only + tooltip below 720px.

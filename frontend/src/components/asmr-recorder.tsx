@@ -509,6 +509,7 @@ function ASMRRecorderContent() {
         inert={mode !== "recording" || undefined}
       >
         <Toolbar
+          isActive={mode === "recording"}
           inspectorOpen={inspectorOpen}
           onToggleInspector={toggleInspector}
           pendingUpdate={pendingUpdate}

@@ -6,6 +6,7 @@ import { hasMediaApi } from "@/lib/utils";
 import { useAudioMonitor, type AudioMonitorState } from "@/hooks/use-audio-monitor";
 import { useSystemAudioMonitor } from "@/hooks/use-system-audio-monitor";
 import { prepareNativeScreens, reconcileNativeScreens } from "@/lib/native-screen";
+import { sourcesRestored } from "@/lib/saved-sources";
 import { computeSlots } from "@/lib/layouts";
 import type {
   RecordingConfig,
@@ -266,6 +267,7 @@ export function RecordingProvider({ children }: { children: React.ReactNode }) {
     try {
       // The audio clock times both tracks, so do not start while it can still pause.
       if (externalConfig.captureMic || externalConfig.captureSystemAudio) await microphoneSettled();
+      await sourcesRestored();
       await prepareNativeScreens(externalConfig);
       if (!computeSlots(externalConfig.layout, externalConfig).some(slot => currentSections.current[slot.section].source !== null)) {
         throw new Error("Add a source to the current layout before recording.");
