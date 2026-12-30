@@ -19,6 +19,7 @@
 - 🖥️ **Native Screen & Region Capture** — ScreenCaptureKit crops and scales to the recording layout before copying frames; a latest-frame buffer keeps memory and latency bounded
 - 🖼️ **Screen Preview Gallery** — Choose a display from still thumbnails, refresh on demand, and position the crop over a larger preview
 - 🧩 **Multi-Section Composition** — Composite multiple screen/camera sources onto one canvas, encoded in-browser with WebCodecs (H.264)
+- ⌨️ **Ready Where You Left Off** — ⌘R starts and stops a take in Recording Mode; the last used screens, regions and cameras and the window size come back at the next launch
 - 🎬 **Recording & Editing Modes** — Saved takes open in a native FilmCraft-powered editor with a multitrack timeline, effects, keyframes, masks, graphics, captions, mixing, multicam and export
 - 🗂️ **Editing Workspaces** — Dockable Apple-styled panels, native `.fcproj` projects, autosave/recovery, proxies and interchange
 - ✂️ **Lossless Trim Editor** — Post-record trimming via `mediabunny` packet-copy (no re-encode)
